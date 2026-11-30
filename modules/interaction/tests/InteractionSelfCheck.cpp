@@ -1423,6 +1423,94 @@ void testRichClipboardAndInspection()
           QStringLiteral("image payload JSON+PNG round-trip succeeds"));
 }
 
+static void testGroupDragWidth()
+{
+    ed::ContainerNode text;
+    text.id = QStringLiteral("text");
+    text.type = ed::ContainerType::Text;
+    text.geometry.width = 180;
+
+    ed::ContainerNode group;
+    group.id = QStringLiteral("group");
+    group.geometry.width = 120;
+    group.geometry.padding = QMarginsF(10, 0, 10, 0);
+
+    ed::DocumentSnapshot snapshot;
+    snapshot.root.children = {text, group};
+    ed::LayoutResult layout;
+    layout.contentRect = QRectF(44, 44, 672, 912);
+    const QRectF textRect(44, 44, 180, 60);
+    const QRectF narrowGroupRect(44, 130, 120, 120);
+    const auto setGroupLayout = [&](const QRectF& rect) {
+        layout.containers = {
+            {text.id, snapshot.root.id, textRect, textRect, textRect},
+            {group.id, snapshot.root.id, rect, rect.adjusted(10, 0, -10, 0), rect},
+        };
+    };
+    const QPointF dropPoint(100, 180);
+    const auto moveIntoGroup = [&] {
+        return ei::ContainerDragEngine::planContainerMove(
+            text.id, text.type, textRect, dropPoint - textRect.center(), dropPoint, layout, snapshot);
+    };
+
+    setGroupLayout(narrowGroupRect);
+    const auto narrowMove = moveIntoGroup();
+    auto candidate = snapshot;
+    check(!narrowMove.isValid && narrowMove.targetParentHighlightRect.isNull() &&
+          !narrowMove.insertionIndicator && narrowMove.guidelines.empty() &&
+          !ei::ContainerDragEngine::applyPlanToCandidateSnapshot(candidate, text.id, narrowMove, text.geometry) &&
+          candidate.root.children.front().id == text.id && candidate.root.children.back().children.empty(),
+          QStringLiteral("reject moving fixed-width text into a narrow group without changing its parent"));
+
+    snapshot.root.children.back().geometry.width = 200;
+    setGroupLayout(QRectF(44, 130, 200, 120));
+    const auto exactMove = moveIntoGroup();
+    candidate = snapshot;
+    check(exactMove.isValid && exactMove.targetParentId == group.id &&
+          ei::ContainerDragEngine::applyPlanToCandidateSnapshot(candidate, text.id, exactMove, text.geometry) &&
+          candidate.root.children.size() == 1 && candidate.root.children.front().children.size() == 1 &&
+          candidate.root.children.front().children.front().id == text.id,
+          QStringLiteral("move fixed-width text into a group with exactly enough content width"));
+
+    text.geometry.position.setX(20);
+    group.geometry.width = 250;
+    group.children = {text};
+    snapshot.root.children = {group};
+    const QRectF groupRect(44, 44, 250, 120);
+    const QRectF childRect(74, 44, 180, 60);
+    layout.containers = {
+        {group.id, snapshot.root.id, groupRect, groupRect.adjusted(10, 0, -10, 0), groupRect},
+        {text.id, group.id, childRect, childRect, childRect},
+    };
+    const auto resizeGroup = [&](bool leftHandle, qreal deltaX) {
+        return ei::ContainerDragEngine::planResizeWidth(
+            group.id, leftHandle, groupRect, QPointF(deltaX, 0), layout.contentRect, layout, snapshot);
+    };
+    for (bool leftHandle : {false, true}) {
+        const auto narrowResize = resizeGroup(leftHandle, leftHandle ? 130 : -130);
+        auto geometry = group.geometry;
+        geometry.width = 120;
+        candidate = snapshot;
+        check(!narrowResize.isValid && narrowResize.targetRect == groupRect && narrowResize.guidelines.empty() &&
+              !ei::ContainerDragEngine::applyPlanToCandidateSnapshot(candidate, group.id, narrowResize, geometry) &&
+              candidate.root.children.front().geometry.width == 250,
+              QStringLiteral("reject shrinking a group below its fixed-width child with either handle"));
+    }
+
+    // 分组左右各留 10 的内边距，子框从内容区 x=20 开始，占宽 180。
+    const auto exactResize = resizeGroup(false, -30);
+    auto geometry = group.geometry;
+    geometry.width = exactResize.targetRect.width();
+    candidate = snapshot;
+    check(exactResize.isValid && qFuzzyCompare(geometry.width, 220.0) &&
+          ei::ContainerDragEngine::applyPlanToCandidateSnapshot(candidate, group.id, exactResize, geometry) &&
+          candidate.root.children.front().geometry.width == 220,
+          QStringLiteral("shrink a group to the exact right edge of its fixed-width child"));
+    const auto offsetResize = resizeGroup(false, -38);
+    check(!offsetResize.isValid,
+          QStringLiteral("reject shrinking past the right edge of a horizontally offset child"));
+}
+
 int main(int argc, char** argv)
 {
     QGuiApplication app(argc, argv);
@@ -1437,6 +1525,7 @@ int main(int argc, char** argv)
     testController();
     testInteractionRegressions();
     testContainerDragEngine();
+    testGroupDragWidth();
     testRichClipboardAndInspection();
 
     out << "\n===== Interaction self-check: ";

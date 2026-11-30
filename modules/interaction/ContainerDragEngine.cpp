@@ -46,12 +46,32 @@ qreal pageContentWidth(const data::DocumentSnapshot& snapshot, const data::Layou
     return baseLayout.contentRect.width();
 }
 
-qreal computedContentWidth(const data::ContainerGeometry& geometry, qreal parentWidth)
+qreal computedFrameWidth(const data::ContainerGeometry& geometry, qreal parentWidth)
 {
-    const qreal frameWidth = geometry.width == 0
+    return geometry.width == 0
         ? (parentWidth - geometry.margin.left() - geometry.margin.right())
         : geometry.width;
-    return frameWidth - geometry.padding.right() - geometry.padding.left();
+}
+
+qreal computedContentWidth(const data::ContainerGeometry& geometry, qreal parentWidth)
+{
+    return computedFrameWidth(geometry, parentWidth) - geometry.padding.right() - geometry.padding.left();
+}
+
+bool fitsGroupContentWidth(const data::ContainerNode& child, qreal parentWidth, qreal localX)
+{
+    const auto& geometry = child.geometry;
+    const bool isImage = child.type == data::ContainerType::Image;
+    const qreal frameWidth = isImage
+        ? child.image.displaySize.width() + geometry.padding.left() + geometry.padding.right()
+        : computedFrameWidth(geometry, parentWidth);
+    const qreal contentWidth = isImage
+        ? child.image.displaySize.width()
+        : frameWidth - geometry.padding.right() - geometry.padding.left();
+    // 顺序排版时，子框的左边界取期望位置与左外边距中的较大值。
+    const qreal right = qMax(localX, geometry.margin.left()) + frameWidth;
+    return finitePositive(parentWidth) && finitePositive(contentWidth) && std::isfinite(right) &&
+           (right <= parentWidth || qFuzzyCompare(right, parentWidth));
 }
 
 qreal targetParentContentWidth(
@@ -325,21 +345,6 @@ DragDropPlan ContainerDragEngine::planContainerMove(
         return plan;
     }
 
-    // 与 Document::moveNode() 保持一致：跨父容器移动文本/分组时校验目标父容器可用内容宽度必须为正
-    if (plan.targetParentId != initialParentId &&
-        (draggedNode->type == data::ContainerType::Text || draggedNode->type == data::ContainerType::Group)) {
-        const qreal parentW = targetParentContentWidth(snapshot, baseLayout, parentNode);
-        const qreal childContentW = computedContentWidth(draggedNode->geometry, parentW);
-        if (!finitePositive(parentW) || !finitePositive(childContentW)) {
-            plan.targetParentHighlightRect = QRectF();
-            plan.insertionIndicator.reset();
-            plan.guidelines.clear();
-            plan.placementMode = data::PlacementMode::Flow;
-            plan.isValid = false;
-            return plan;
-        }
-    }
-
     computeFlowOrderAndIndicator(
         parentNode, draggedId, initialParentId, initialIndex,
         plan.targetParentId, plan.targetParentContentRect,
@@ -348,6 +353,24 @@ DragDropPlan ContainerDragEngine::planContainerMove(
     computeFlowLocalPosition(
         draggedNode, parentNode, draggedId, initialParentId, initialIndex,
         initialRect, delta, targetRect, baseLayout, plan);
+
+    // 跨父移动时，文本/分组必须保留正的内容宽度。拖入分组的子框还要放得进父内容区。
+    if (plan.targetParentId != initialParentId &&
+        (draggedNode->type == data::ContainerType::Text || draggedNode->type == data::ContainerType::Group)) {
+        const qreal parentW = targetParentContentWidth(snapshot, baseLayout, parentNode);
+        const bool fits = parentNode == &snapshot.root
+            ? finitePositive(parentW) && finitePositive(computedContentWidth(draggedNode->geometry, parentW))
+            : fitsGroupContentWidth(*draggedNode, parentW, plan.localPosition.x());
+        if (!fits) {
+            plan.targetParentHighlightRect = QRectF();
+            plan.insertionIndicator.reset();
+            plan.guidelines.clear();
+            plan.targetRect = initialRect;
+            plan.localPosition = draggedNode->geometry.position;
+            plan.isValid = false;
+            return plan;
+        }
+    }
 
     plan.placementMode = data::PlacementMode::Flow;
     plan.isValid = true;
@@ -551,9 +574,17 @@ DragDropPlan ContainerDragEngine::planResizeWidth(
     const QPointF& delta,
     const QRectF& parentContentRect,
     const data::LayoutResult& baseLayout,
+    const data::DocumentSnapshot& snapshot,
     qreal zoom)
 {
     DragDropPlan plan;
+    plan.targetParentContentRect = parentContentRect;
+    const auto* node = findNodeInTree(snapshot.root, draggedId);
+    if (!node || node == &snapshot.root) {
+        plan.isValid = false;
+        return plan;
+    }
+
     const qreal safeZoom = qMax<qreal>(0.25, zoom);
     const qreal snapThreshold = kBaseSnapThresholdPx / safeZoom;
 
@@ -597,8 +628,23 @@ DragDropPlan ContainerDragEngine::planResizeWidth(
         }
     }
 
+    if (node->type == data::ContainerType::Group && targetRect.width() < initialRect.width()) {
+        auto geometry = node->geometry;
+        geometry.width = targetRect.width();
+        const qreal contentWidth = computedContentWidth(geometry, parentContentRect.width());
+        if (!finitePositive(contentWidth) ||
+            std::any_of(node->children.begin(), node->children.end(), [contentWidth](const auto& child) {
+                return !fitsGroupContentWidth(child, contentWidth, child.geometry.position.x());
+            })) {
+            plan.targetRect = initialRect;
+            plan.localPosition = node->geometry.position;
+            plan.guidelines.clear();
+            plan.isValid = false;
+            return plan;
+        }
+    }
+
     plan.targetRect = targetRect;
-    plan.targetParentContentRect = parentContentRect;
     plan.localPosition = QPointF(
         qMax<qreal>(0, targetRect.left() - parentContentRect.left()),
         qMax<qreal>(0, targetRect.top() - parentContentRect.top()));

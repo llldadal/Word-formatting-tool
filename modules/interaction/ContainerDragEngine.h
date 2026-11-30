@@ -53,7 +53,7 @@ public:
         const data::DocumentSnapshot& snapshot,
         qreal zoom = 1.0);
 
-    // 计算调整容器手柄宽度时的几何方案与吸附线（修复左手柄拉伸未更新 x 坐标问题）
+    // 计算宽度手柄的几何方案与吸附线。缩小分组时，从快照读取子容器的盒模型。
     static DragDropPlan planResizeWidth(
         const data::ContainerId& draggedId,
         bool isLeftHandle,
@@ -61,6 +61,7 @@ public:
         const QPointF& delta,
         const QRectF& parentContentRect,
         const data::LayoutResult& baseLayout,
+        const data::DocumentSnapshot& snapshot,
         qreal zoom = 1.0);
 
     // 计算调整图片大小（8 个角/边手柄）的目标显示尺寸、位置与吸附线
