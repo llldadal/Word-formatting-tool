@@ -2,6 +2,7 @@
 
 #include "DocumentSnapshot.h"
 #include "LayoutResult.h"
+#include "PagedLayout.h"
 
 #include <QPointF>
 #include <QTimer>
@@ -20,6 +21,10 @@ public:
 
     void setDocumentData(const editor::data::DocumentSnapshot& snapshot,
                          const editor::data::LayoutResult& result);
+
+    // v0.2 多页排版：非空时画布按页纵向堆叠绘制；传入空结果即回到上面的单页路径。
+    void setDocumentData(const editor::data::DocumentSnapshot& snapshot,
+                         const editor::layout::v02::PagedLayoutResult& result);
 
     void setInteraction(editor::interaction::EditorInteraction* interaction);
 
@@ -64,8 +69,17 @@ private:
     void paintOverflowMark(QPainter& painter) const;
     void updateBlinkTimer();
 
+    // v0.2 多页排版渲染。以下声明均为新增，上面的单页实现保持原样。
+    QRectF firstPageRectInPaper() const;
+    qreal pageStrideInPaper() const;
+    QRectF pagedAreaInPaper() const;
+    void paintPaged(QPainter& painter) const;
+    void paintPagedPage(QPainter& painter, const editor::layout::v02::LayoutPage& page,
+                        const QRectF& visibleInPage) const;
+
     editor::data::DocumentSnapshot m_snapshot;
     editor::data::LayoutResult m_result;
+    editor::layout::v02::PagedLayoutResult m_paged;   // 非空表示多页路径
 
     editor::interaction::EditorInteraction* m_interaction = nullptr;
 
@@ -79,4 +93,5 @@ private:
     static constexpr int kCanvasMargin = 36;
     static constexpr qreal kFallbackPaperWidth = 760;
     static constexpr qreal kFallbackPaperHeight = 1000;
+    static constexpr qreal kPageGapInPaper = 24;   // v0.2 多页：页与页之间的纸张间距
 };
