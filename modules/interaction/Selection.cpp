@@ -22,16 +22,17 @@ bool lineOf(const data::LayoutResult& layout, const data::TextFragment& f, QText
     return true;
 }
 
-// 源偏移 → 纸张 x。cursorToX 在不同 Qt 版本里可能返回绝对坐标或相对行首，
-// 用「相对 textStart 的增量 + 片段真实左边界」可以同时兼容两者：
-// f.rect.left() 就是该行 setPosition() 时的纸张 x。
+// 源偏移 → 纸张 x。
+// Qt 6 的 cursorToX() 返回相对排版原点、已包含行位置和对齐偏移的纸张坐标：
+// 居中行的行首会比片段左边多出居中偏移，右对齐行会多出右对齐偏移。
+// 原实现减去 cursorToX(begin) 再加回 f.rect.left()，把这段偏移抵消掉了，
+// 导致居中/右对齐时选区高亮和光标一起贴到片段左边。这里直接采用 Qt 的结果。
 qreal xAt(const data::TextFragment& f, const QTextLine& line, int offset)
 {
     const int begin = line.textStart();
     const int end   = begin + line.textLength();
     const int pos   = qBound(begin, begin + (offset - f.sourceRange.start), end);
-    const qreal base = line.cursorToX(begin);
-    const qreal x    = f.rect.left() + (line.cursorToX(pos) - base);
+    const qreal x   = line.cursorToX(pos);
     return qBound(f.rect.left(), x, f.rect.right());
 }
 
