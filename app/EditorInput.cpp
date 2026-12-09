@@ -103,7 +103,8 @@ void EditorInput::paintEvent(QPaintEvent*)
     }
 
     const auto caret = caretOnPaper();
-    if (caret.isValid()) {
+    // 闪烁相位由画布的时钟提供，隐藏相位时不绘制光标竖线。
+    if (caret.isValid() && canvas_.isCaretVisible()) {
         painter.setPen(QPen(QColor(26, 26, 26), 1 / canvas_.zoom()));
         painter.drawLine(caret.topLeft(), caret.bottomLeft());
     }
@@ -125,6 +126,7 @@ void EditorInput::mousePressEvent(QMouseEvent* event)
         event->ignore();
         return;
     }
+    canvas_.resetCaretBlink();
     event->accept();
 }
 
@@ -163,6 +165,7 @@ void EditorInput::keyPressEvent(QKeyEvent* event)
     if (event->key() == Qt::Key_Escape && !session_.state().preedit.text.isEmpty())
         QGuiApplication::inputMethod()->reset();
     session_.key({event->key(), event->modifiers(), event->text()}, {});
+    canvas_.resetCaretBlink();
     event->accept();
 }
 
@@ -213,12 +216,14 @@ QVariant EditorInput::inputMethodQuery(Qt::InputMethodQuery query) const
 void EditorInput::focusInEvent(QFocusEvent* event)
 {
     QWidget::focusInEvent(event);
+    canvas_.resetCaretBlink();
     refreshInputMethod();
     update();
 }
 
 void EditorInput::focusOutEvent(QFocusEvent* event)
 {
+    canvas_.setCaretBlinking(false);
     session_.endSelection();
     if (!session_.state().preedit.text.isEmpty()) {
         interaction::EditAction cancel;

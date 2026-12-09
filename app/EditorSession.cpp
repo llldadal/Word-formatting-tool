@@ -149,8 +149,10 @@ void EditorSession::startDocument(document::Document document, const data::Conta
 void EditorSession::setLayoutSnapshot(data::DocumentSnapshot snapshot)
 {
     auto newLayout = layout::composeLayout(snapshot);
+    auto newPaged = layout::v02::composeLayout(snapshot);
     snapshot_ = std::move(snapshot);
     layout_ = std::move(newLayout);
+    pagedLayout_ = std::move(newPaged);
 }
 
 std::optional<data::ContainerId> EditorSession::insertImage(const QString& path, data::PlacementMode placement)

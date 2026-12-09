@@ -24,6 +24,7 @@
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QToolBar>
+#include <QTimer>
 
 #include <algorithm>
 
@@ -89,6 +90,9 @@ EditorIntegration::EditorIntegration(MainWindow& window) : QObject(&window), win
     });
     connect(scroll_->horizontalScrollBar(), &QScrollBar::valueChanged, input_, &EditorInput::refreshInputMethod);
     connect(scroll_->verticalScrollBar(), &QScrollBar::valueChanged, input_, &EditorInput::refreshInputMethod);
+    // 画布只做闪烁时钟：相位翻转时局部重绘覆盖层；数据变化后重新点亮光标。
+    connect(canvas_, &CanvasWidget::caretBlinkChanged, input_, [this](bool) { input_->update(); });
+    connect(&session_, &EditorSession::changed, this, [this](bool) { canvas_->resetCaretBlink(); });
     refresh(true);
     input_->setFocus();
 }
@@ -224,8 +228,12 @@ void EditorIntegration::bindActions()
 
 void EditorIntegration::refresh(bool layoutChanged)
 {
-    if (layoutChanged)
+    if (layoutChanged) {
         window_.updateLayoutData(session_.snapshot(), session_.layout());
+        // v0.2 多页排版：单页结果继续供交互命中使用，画布改由多页结果纵向绘制。
+        if (canvas_)
+            canvas_->setDocumentData(session_.snapshot(), session_.pagedLayout());
+    }
     if (caret_)
         caret_->setText(QStringLiteral("光标：%1").arg(session_.state().caret.offset));
     refreshToolbar();
@@ -285,16 +293,21 @@ void EditorIntegration::setZoom(qreal zoom)
     auto* viewport = scroll_->viewport();
     const auto anchor = canvas_->widgetToPaper(canvas_->mapFrom(viewport, QPointF(viewport->rect().center())));
     canvas_->setZoom(zoom);
-    const auto target = canvas_->mapTo(viewport, canvas_->paperToWidget(anchor)).toPoint();
-    const auto offset = target - viewport->rect().center();
-    auto* horizontal = scroll_->horizontalScrollBar();
-    auto* vertical = scroll_->verticalScrollBar();
-    horizontal->setValue(horizontal->value() + offset.x());
-    vertical->setValue(vertical->value() + offset.y());
+    // 画布换尺寸后滚动条范围要到本轮布局结束才更新，同步赋值会被旧范围钳掉，
+    // 因此延后一步再恢复锚点，写法与 MainWindow::setZoom 保持一致。
+    QTimer::singleShot(0, this, [this, anchor] {
+        auto* viewport = scroll_->viewport();
+        const auto target = canvas_->mapTo(viewport, canvas_->paperToWidget(anchor)).toPoint();
+        const auto offset = target - viewport->rect().center();
+        auto* horizontal = scroll_->horizontalScrollBar();
+        auto* vertical = scroll_->verticalScrollBar();
+        horizontal->setValue(horizontal->value() + offset.x());
+        vertical->setValue(vertical->value() + offset.y());
+        input_->update();
+        input_->refreshInputMethod();
+    });
     if (zoom_)
         zoom_->setText(QStringLiteral("缩放：%1%").arg(qRound(canvas_->zoom() * 100)));
-    input_->update();
-    input_->refreshInputMethod();
 }
 
 void EditorIntegration::insertImage(data::PlacementMode placement)
