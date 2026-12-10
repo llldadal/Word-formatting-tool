@@ -291,23 +291,36 @@ void EditorIntegration::setParagraphRole(int level)
 void EditorIntegration::setZoom(qreal zoom)
 {
     auto* viewport = scroll_->viewport();
-    const auto anchor = canvas_->widgetToPaper(canvas_->mapFrom(viewport, QPointF(viewport->rect().center())));
+    // 锚点用纸张坐标保存，本身与缩放无关，因此后一次缩放可以直接覆盖前一次。
+    pendingZoomAnchor_ = canvas_->widgetToPaper(canvas_->mapFrom(viewport, QPointF(viewport->rect().center())));
     canvas_->setZoom(zoom);
-    // 画布换尺寸后滚动条范围要到本轮布局结束才更新，同步赋值会被旧范围钳掉，
-    // 因此延后一步再恢复锚点，写法与 MainWindow::setZoom 保持一致。
-    QTimer::singleShot(0, this, [this, anchor] {
-        auto* viewport = scroll_->viewport();
-        const auto target = canvas_->mapTo(viewport, canvas_->paperToWidget(anchor)).toPoint();
-        const auto offset = target - viewport->rect().center();
-        auto* horizontal = scroll_->horizontalScrollBar();
-        auto* vertical = scroll_->verticalScrollBar();
-        horizontal->setValue(horizontal->value() + offset.x());
-        vertical->setValue(vertical->value() + offset.y());
-        input_->update();
-        input_->refreshInputMethod();
-    });
     if (zoom_)
         zoom_->setText(QStringLiteral("缩放：%1%").arg(qRound(canvas_->zoom() * 100)));
+    // 画布换尺寸后滚动条范围要到本轮布局结束才更新，同步赋值会被旧范围钳掉，
+    // 因此延后一步再恢复锚点。回调只挂一次且只认最新锚点，连续缩放不会被旧回调拉回中途位置。
+    if (!zoomRestorePending_) {
+        zoomRestorePending_ = true;
+        QTimer::singleShot(0, this, [this] { restoreZoomAnchor(); });
+    }
+}
+
+void EditorIntegration::restoreZoomAnchor()
+{
+    zoomRestorePending_ = false;
+    if (!pendingZoomAnchor_)
+        return;
+    const auto anchor = *pendingZoomAnchor_;
+    pendingZoomAnchor_.reset();
+
+    auto* viewport = scroll_->viewport();
+    const auto target = canvas_->mapTo(viewport, canvas_->paperToWidget(anchor)).toPoint();
+    const auto offset = target - viewport->rect().center();
+    auto* horizontal = scroll_->horizontalScrollBar();
+    auto* vertical = scroll_->verticalScrollBar();
+    horizontal->setValue(horizontal->value() + offset.x());
+    vertical->setValue(vertical->value() + offset.y());
+    input_->update();
+    input_->refreshInputMethod();
 }
 
 void EditorIntegration::insertImage(data::PlacementMode placement)

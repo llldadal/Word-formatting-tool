@@ -76,6 +76,8 @@ private:
     void paintPaged(QPainter& painter) const;
     void paintPagedPage(QPainter& painter, const editor::layout::v02::LayoutPage& page,
                         const QRectF& visibleInPage) const;
+    // 多页路径下逐页绘制排版框，样式与单页 paintLayoutBoxes 保持一致。
+    void paintPagedLayoutBoxes(QPainter& painter, const editor::layout::v02::LayoutPage& page) const;
 
     editor::data::DocumentSnapshot m_snapshot;
     editor::data::LayoutResult m_result;

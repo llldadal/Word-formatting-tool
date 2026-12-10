@@ -583,8 +583,39 @@ void CanvasWidget::paintPaged(QPainter& painter) const
         painter.translate(m_origin.x(), m_origin.y() + offsetY * m_zoom);
         painter.scale(m_zoom, m_zoom);
         paintPagedPage(painter, m_paged.pages[index], visibleInPaper.translated(0, -offsetY));
+        if (m_showBoxes) {
+            paintPagedLayoutBoxes(painter, m_paged.pages[index]);
+        }
         painter.restore();
     }
+}
+
+// 多页路径的排版框：矩形都是该页纸张内的局部坐标，调用方已把坐标系平移缩放到这一页。
+void CanvasWidget::paintPagedLayoutBoxes(QPainter& painter,
+                                         const editor::layout::v02::LayoutPage& page) const
+{
+    painter.save();
+    painter.setBrush(Qt::NoBrush);
+
+    painter.setPen(QPen(QColor(0x2f, 0x80, 0xed, 190), qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
+    for (const ContainerLayout& layout : page.containers) {
+        painter.drawRect(layout.rect);
+    }
+
+    painter.setPen(QPen(QColor(0xf2, 0x99, 0x4a, 200), qMax(0.8 / m_zoom, 0.4), Qt::DotLine));
+    for (const TextFragment& fragment : page.textFragments) {
+        painter.drawRect(fragment.rect);
+    }
+
+    painter.setPen(QPen(QColor(0x27, 0xae, 0x60, 200), qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
+    for (const ImageLayout& imageLayout : page.images) {
+        painter.drawRect(imageLayout.rect);
+    }
+
+    painter.setPen(QPen(QColor(0x9b, 0x51, 0xe0, 220), qMax(1.0 / m_zoom, 0.6), Qt::DashDotLine));
+    painter.drawRect(page.layoutBounds);
+
+    painter.restore();
 }
 
 void CanvasWidget::paintPagedPage(QPainter& painter, const editor::layout::v02::LayoutPage& page,
