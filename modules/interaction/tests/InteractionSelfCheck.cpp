@@ -18,6 +18,7 @@
 #include <QString>
 #include <QStringConverter>
 #include <QStringList>
+#include <QTextOption>
 #include <QTextStream>
 #include <QtGlobal>
 
@@ -1511,6 +1512,147 @@ static void testGroupDragWidth()
           QStringLiteral("reject shrinking past the right edge of a horizontally offset child"));
 }
 
+// 对齐坐标复现：检查选区与光标在左、中、右对齐下是否贴近文字实际起点。
+// pinPosition 为 true 时模仿排版模块的 line.setPosition(rect.topLeft())；
+// 为 false 时保留 Qt 按对齐方式自动计算的行起点，用来确认两种路径的差异。
+static void testAlignmentGeometry()
+{
+    out << "\n=== 对齐方式下的选区与光标坐标 ===\n";
+
+    QFont font;
+    font.setPointSize(12);
+
+    const auto inspect = [&](const QString& name, Qt::Alignment align, bool pinPosition) {
+        const QString text = QStringLiteral("居中对齐的短行");
+        auto textLayout = std::make_shared<QTextLayout>(text, font);
+        QTextOption option;
+        option.setAlignment(align);
+        option.setWrapMode(QTextOption::NoWrap);
+        textLayout->setTextOption(option);
+        textLayout->beginLayout();
+        QTextLine line = textLayout->createLine();
+        line.setLineWidth(300);
+        textLayout->endLayout();
+        if (pinPosition)
+            line.setPosition(QPointF(50, 0));
+
+        const qreal natural = line.naturalTextWidth();
+        // cursorToX 返回 Qt 认定的纸张坐标，已包含行位置与对齐偏移，
+        // 直接作为选区左边界和光标应该落到的正确位置。
+        const qreal expectedLeft = line.cursorToX(2);
+
+        ed::LayoutResult layout;
+        layout.pageRect = QRectF(0, 0, 400, 600);
+        layout.contentRect = QRectF(0, 0, 300, 600);
+        layout.textLayouts.push_back(textLayout);
+
+        ed::TextFragment fragment;
+        fragment.containerId = QStringLiteral("body");
+        fragment.sourceRange = {0, int(text.size())};
+        fragment.rect = QRectF(0, 0, 300, line.height());
+        fragment.layoutIndex = 0;
+        fragment.lineIndex = 0;
+        layout.textFragments.push_back(fragment);
+
+        const auto rects = ei::selectionRects(layout, fragment.containerId, {2, 5});
+        const QRectF caret = ei::caretRect(layout, fragment.containerId, 2);
+        const qreal selectionLeft = rects.empty() ? -1.0 : rects.front().left();
+        const ei::Hit hit = ei::hitTest(layout, QPointF(expectedLeft, line.height() / 2.0));
+
+        out << "  " << name << (pinPosition ? "（固定行位置）" : "（Qt 自动行位置）")
+            << " line.x=" << line.x()
+            << " cursorToX(0)=" << line.cursorToX(0)
+            << " cursorToX(2)=" << line.cursorToX(2)
+            << " naturalWidth=" << natural
+            << " 选区left=" << selectionLeft
+            << " 光标x=" << caret.left()
+            << " 期望left=" << expectedLeft << "\n";
+
+        check(!rects.empty() && qAbs(selectionLeft - expectedLeft) < 1.0,
+              QStringLiteral("%1%2：选区左边界应贴近文字实际起点")
+                  .arg(name, pinPosition ? QStringLiteral("（固定行位置）") : QStringLiteral("（Qt 自动行位置）")));
+        check(qAbs(caret.left() - expectedLeft) < 1.0,
+              QStringLiteral("%1%2：光标应贴近文字实际起点")
+                  .arg(name, pinPosition ? QStringLiteral("（固定行位置）") : QStringLiteral("（Qt 自动行位置）")));
+        check(hit.offset == 2,
+              QStringLiteral("%1%2：点击文字实际位置应命中同一字符偏移（实际 %3）")
+                  .arg(name, pinPosition ? QStringLiteral("（固定行位置）") : QStringLiteral("（Qt 自动行位置）"))
+                  .arg(hit.offset));
+    };
+
+    for (bool pinPosition : {true, false}) {
+        inspect(QStringLiteral("左对齐"), Qt::AlignLeft, pinPosition);
+        inspect(QStringLiteral("居中"), Qt::AlignHCenter, pinPosition);
+        inspect(QStringLiteral("右对齐"), Qt::AlignRight, pinPosition);
+    }
+}
+
+// 上下键在居中段落内应保持期望列，而不是因为 caretRect 偏左而跳回行首。
+static void testAlignmentCaretNavigation()
+{
+    out << "\n=== 居中段落的上下键列保持 ===\n";
+
+    QFont font;
+    font.setPointSize(12);
+    const QString text = QStringLiteral("第一行文字\n第二行文字");
+
+    // QTextLayout 不会把 '\n' 当成换行，每一行用一个独立的 QTextLayout。
+    const auto buildLine = [&](const QString& content, qreal y) {
+        auto lineLayout = std::make_shared<QTextLayout>(content, font);
+        QTextOption option;
+        option.setAlignment(Qt::AlignHCenter);
+        option.setWrapMode(QTextOption::NoWrap);
+        lineLayout->setTextOption(option);
+        lineLayout->beginLayout();
+        QTextLine line = lineLayout->createLine();
+        line.setLineWidth(300);
+        line.setPosition(QPointF(0, y));
+        lineLayout->endLayout();
+        return lineLayout;
+    };
+    auto firstLayout = buildLine(QStringLiteral("第一行文字"), 0);
+    const qreal firstHeight = firstLayout->lineAt(0).height();
+    auto secondLayout = buildLine(QStringLiteral("第二行文字"), firstHeight);
+    const QTextLine first = firstLayout->lineAt(0);
+
+    ed::DocumentSnapshot doc;
+    ed::ContainerNode node;
+    node.id = QStringLiteral("t");
+    node.type = ed::ContainerType::Text;
+    node.placement = ed::PlacementMode::Flow;
+    node.text.text = text;
+    ed::ParagraphInfo p0{{0, 5}, ed::ParagraphRole::Body, 1, {}, {}};
+    p0.format.alignment = ed::ParagraphAlignment::Center;
+    ed::ParagraphInfo p1{{6, 11}, ed::ParagraphRole::Body, 1, {}, {}};
+    p1.format.alignment = ed::ParagraphAlignment::Center;
+    node.text.paragraphs = {p0, p1};
+    doc.root.children.push_back(node);
+
+    ed::LayoutResult layout;
+    layout.pageRect = QRectF(0, 0, 400, 600);
+    layout.contentRect = QRectF(0, 0, 300, 600);
+    layout.textLayouts = {firstLayout, secondLayout};
+    layout.textFragments.push_back({QStringLiteral("t"), {0, 5},
+                                    QRectF(0, 0, 300, firstHeight), 0, 0});
+    layout.textFragments.push_back({QStringLiteral("t"), {6, 11},
+                                    QRectF(0, firstHeight, 300, secondLayout->lineAt(0).height()), 1, 0});
+
+    const ei::InteractionState state = ei::makeInitialState(doc, layout, QStringLiteral("t"), 8);
+    const auto up = ei::applyKey(state, makeKey(Qt::Key_Up), doc, layout);
+    const qreal expected = first.cursorToX(2);
+
+    out << "  第二行 offset 8 光标 x=" << state.caret.rect.center().x()
+        << " 按上键后 offset=" << up.state.caret.offset
+        << " x=" << up.state.caret.rect.center().x()
+        << " 第一行 offset 2 期望 x=" << expected << "\n";
+
+    check(up.state.caret.offset == 2,
+          QStringLiteral("居中段落按上键应落在第一行同一列（实际 offset %1）")
+              .arg(up.state.caret.offset));
+    check(qAbs(up.state.caret.rect.center().x() - expected) < 2.0,
+          QStringLiteral("居中段落按上键应保留期望列"));
+}
+
 int main(int argc, char** argv)
 {
     QGuiApplication app(argc, argv);
@@ -1527,6 +1669,8 @@ int main(int argc, char** argv)
     testContainerDragEngine();
     testGroupDragWidth();
     testRichClipboardAndInspection();
+    testAlignmentGeometry();
+    testAlignmentCaretNavigation();
 
     out << "\n===== Interaction self-check: ";
     if (failures == 0)
