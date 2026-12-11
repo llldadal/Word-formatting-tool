@@ -1,10 +1,14 @@
 #include "EditorIntegration.h"
 
 #include "CanvasWidget.h"
-#include "EditorInput.h"
+#include "ContainerHitTest.h"
+#include "ContextMenuBuilder.h"
+#include "InteractionController.h"
 #include "MainWindow.h"
+#include "PageCanvasGeometry.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
@@ -14,257 +18,480 @@
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QInputMethod>
-#include <QKeySequence>
-#include <QLabel>
-#include <QMenu>
-#include <QMenuBar>
-#include <QMetaMethod>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStatusBar>
-#include <QToolBar>
-#include <QTimer>
 
 #include <algorithm>
 
 namespace editor::app {
 namespace {
 
-template<class T>
-T* requiredChild(const QObject& owner, const QString& name = {})
-{
-    auto* child = owner.findChild<T*>(name);
-    if (!child)
-        qFatal("Missing %s %s in MainWindow", T::staticMetaObject.className(), qPrintable(name));
-    return child;
-}
+constexpr std::array alignments{data::ParagraphAlignment::Left, data::ParagraphAlignment::Center,
+                                data::ParagraphAlignment::Right, data::ParagraphAlignment::Justify};
 
-template<class Sender, class Signal>
-void disconnectPlaceholder(Sender* sender, Signal signal, MainWindow& window, const char* slot)
+bool isContainerHit(const interaction::ContainerHitResult& hit)
 {
-    const auto& metaObject = MainWindow::staticMetaObject;
-    const int index = metaObject.indexOfSlot(slot);
-    if (index >= 0)
-        QObject::disconnect(sender, QMetaMethod::fromSignal(signal), &window, metaObject.method(index));
+    using interaction::ContainerHitType;
+    return hit.isHandle() || hit.type == ContainerHitType::ContainerBorder ||
+           hit.type == ContainerHitType::FloatingImage;
 }
 
 } // namespace
 
-EditorIntegration::EditorIntegration(MainWindow& window) : QObject(&window), window_(window)
+EditorIntegration::EditorIntegration(MainWindow& window)
+    : QObject(&window), window_(window), canvas_(window.canvas()), scroll_(window.scrollArea())
 {
-    canvas_ = requiredChild<CanvasWidget>(window_, QStringLiteral("canvas"));
-    scroll_ = requiredChild<QScrollArea>(window_, QStringLiteral("scrollArea"));
-    input_ = new EditorInput(*canvas_, session_);
-
-    auto* toolbar = requiredChild<QToolBar>(window_, QStringLiteral("mainToolBar"));
-    font_ = requiredChild<QFontComboBox>(*toolbar);
-    size_ = requiredChild<QDoubleSpinBox>(*toolbar);
-    const auto combos = toolbar->findChildren<QComboBox*>();
-    const auto paragraph = std::find_if(combos.begin(), combos.end(),
-        [this](QComboBox* combo) { return combo != font_; });
-    if (paragraph == combos.end())
-        qFatal("Missing the paragraph selector in MainWindow");
-    paragraph_ = *paragraph;
-    size_->setKeyboardTracking(false);
-    paragraph_->setItemData(0, 0);
-    paragraph_->setItemData(1, -1);
-    paragraph_->setItemData(2, 1);
-    for (int level = 2; level <= 9; ++level)
-        paragraph_->addItem(QStringLiteral("标题 %1").arg(level), level);
-
-    for (auto* label : window_.statusBar()->findChildren<QLabel*>()) {
-        if (label->text().startsWith(QStringLiteral("光标：")))
-            caret_ = label;
-        if (label->text().startsWith(QStringLiteral("缩放：")))
-            zoom_ = label;
-    }
-
     bindActions();
+    bindCanvas();
     connect(&session_, &EditorSession::changed, this, &EditorIntegration::refresh);
     connect(&session_, &EditorSession::editRejected, this, [this](const QString& reason) {
         window_.statusBar()->showMessage(reason, 8000);
     });
-    connect(&session_, &EditorSession::clipboardRequested, this, [](const QString& text) {
-        QGuiApplication::clipboard()->setText(text);
-    });
-    connect(scroll_->horizontalScrollBar(), &QScrollBar::valueChanged, input_, &EditorInput::refreshInputMethod);
-    connect(scroll_->verticalScrollBar(), &QScrollBar::valueChanged, input_, &EditorInput::refreshInputMethod);
-    // 画布只做闪烁时钟：相位翻转时局部重绘覆盖层；数据变化后重新点亮光标。
-    connect(canvas_, &CanvasWidget::caretBlinkChanged, input_, [this](bool) { input_->update(); });
-    connect(&session_, &EditorSession::changed, this, [this](bool) { canvas_->resetCaretBlink(); });
+    connect(scroll_->horizontalScrollBar(), &QScrollBar::valueChanged, canvas_, &CanvasWidget::refreshInputMethod);
+    connect(scroll_->verticalScrollBar(), &QScrollBar::valueChanged, canvas_, &CanvasWidget::refreshInputMethod);
     refresh(true);
-    input_->setFocus();
+    canvas_->setFocus();
 }
 
 EditorIntegration::~EditorIntegration()
 {
-    disconnect(&session_, nullptr, this, nullptr);
-    delete input_;
+    canvas_->setInputHandlers({});
+}
+
+void EditorIntegration::bindCanvas()
+{
+    CanvasWidget::InputHandlers handlers;
+    handlers.press = [this](QPointF point, Qt::KeyboardModifiers mods) {
+        return pointerPress(point, mods);
+    };
+    handlers.move = [this](QPointF point, Qt::MouseButtons buttons, Qt::KeyboardModifiers mods) {
+        return pointerMove(point, buttons, mods);
+    };
+    handlers.release = [this](QPointF point, Qt::KeyboardModifiers mods) {
+        return pointerRelease(point, mods);
+    };
+    handlers.contextMenu = [this](QPointF point, QPoint global) { return showContextMenu(point, global); };
+    handlers.key = [this](const interaction::KeyInput& input) { return key(input); };
+    handlers.ime = [this](const interaction::ImeInput& input) {
+        return session_.containerSelection().empty() && session_.ime(input);
+    };
+    handlers.focusLost = [this] {
+        cancelGesture();
+        if (!session_.state().preedit.text.isEmpty())
+            runAction(interaction::EditActionKind::CancelPreedit);
+    };
+    canvas_->setInputHandlers(std::move(handlers));
 }
 
 void EditorIntegration::bindActions()
 {
-    const auto action = [this](const QString& name) { return requiredChild<QAction>(window_, name); };
-    const auto bind = [this](auto* sender, auto signal, const char* slot, auto handler) {
-        disconnectPlaceholder(sender, signal, window_, slot);
-        connect(sender, signal, this, handler);
-    };
-
-    bind(action(QStringLiteral("actionNew")), &QAction::triggered, "newDocument()", [this] {
+    using interaction::EditActionKind;
+    const auto& actions = window_.editorActions();
+    connect(actions.newDocument, &QAction::triggered, this, [this] {
+        cancelGesture();
         QGuiApplication::inputMethod()->reset();
         if (session_.newDocument())
             window_.statusBar()->showMessage(QStringLiteral("已新建文档"), 3000);
-        input_->setFocus();
+        canvas_->setFocus();
     });
-    bind(action(QStringLiteral("actionExportWord")), &QAction::triggered, "exportWord()", &EditorIntegration::exportWord);
-    auto* selectAll = action(QStringLiteral("actionSelectAll"));
-    input_->addAction(selectAll);
-    connect(selectAll, &QAction::triggered, this, [this] {
-        interaction::EditAction request;
-        request.kind = interaction::EditActionKind::SelectAll;
-        session_.action(request);
-        input_->setFocus();
+    connect(actions.exportWord, &QAction::triggered, this, &EditorIntegration::exportWord);
+    connect(actions.selectAll, &QAction::triggered, this, [this] {
+        cancelGesture();
+        session_.clearContainerSelection();
+        runAction(EditActionKind::SelectAll);
+        canvas_->setFocus();
     });
-    auto* editMenu = requiredChild<QMenu>(window_, QStringLiteral("menuEdit"));
-    const auto addClipboardAction = [this, editMenu, selectAll](const QString& name, const QString& title,
-        QKeySequence::StandardKey shortcut, interaction::EditActionKind kind) {
-        auto* item = new QAction(title, editMenu);
-        item->setObjectName(name);
-        item->setShortcuts(shortcut);
-        editMenu->insertAction(selectAll, item);
-        input_->addAction(item);
-        connect(item, &QAction::triggered, this, [this, kind] {
-            interaction::EditAction request;
-            request.kind = kind;
-            if (kind == interaction::EditActionKind::Paste)
-                request.text = QGuiApplication::clipboard()->text();
-            session_.action(request);
-            input_->setFocus();
-        });
-    };
-    addClipboardAction(QStringLiteral("actionCut"), QStringLiteral("剪切"), QKeySequence::Cut,
-                       interaction::EditActionKind::Cut);
-    addClipboardAction(QStringLiteral("actionCopy"), QStringLiteral("复制"), QKeySequence::Copy,
-                       interaction::EditActionKind::Copy);
-    addClipboardAction(QStringLiteral("actionPaste"), QStringLiteral("粘贴"), QKeySequence::Paste,
-                       interaction::EditActionKind::Paste);
-    editMenu->insertSeparator(selectAll);
+    connect(actions.cut, &QAction::triggered, this, [this] { copyOrCut(true); });
+    connect(actions.copy, &QAction::triggered, this, [this] { copyOrCut(false); });
+    connect(actions.paste, &QAction::triggered, this, [this] {
+        cancelGesture();
+        QGuiApplication::inputMethod()->commit();
+        session_.pasteFromMimeData(QGuiApplication::clipboard()->mimeData());
+        canvas_->setFocus();
+    });
+    connect(actions.undo, &QAction::triggered, this, [this] {
+        cancelGesture();
+        QGuiApplication::inputMethod()->reset();
+        session_.undo();
+        canvas_->setFocus();
+    });
+    connect(actions.redo, &QAction::triggered, this, [this] {
+        cancelGesture();
+        QGuiApplication::inputMethod()->reset();
+        session_.redo();
+        canvas_->setFocus();
+    });
 
-    font_->setInsertPolicy(QComboBox::NoInsert);
-    disconnectPlaceholder(font_, &QFontComboBox::currentFontChanged, window_, "applyFontFamily(QFont)");
-    connect(font_, &QComboBox::activated, this, [this](int index) {
-        const auto family = font_->itemText(index);
+    auto* font = window_.fontSelector();
+    connect(font, &QComboBox::activated, this, [this, font](int index) {
+        const auto family = font->itemText(index);
         if (family.isEmpty())
             return;
-
         data::TextStyleOverride style;
         style.fontFamily = family;
         setCharStyle(style);
-        input_->setFocus();
+        canvas_->setFocus();
     });
-    connect(size_, &QDoubleSpinBox::valueChanged, this, [this](double points) {
+    connect(window_.sizeSelector(), &QDoubleSpinBox::valueChanged, this, [this](double points) {
+        // 5 pt 是混合字号的显示值。
+        if (points < 6)
+            return;
         data::TextStyleOverride style;
         style.fontSizePt = points;
         setCharStyle(style);
     });
-    disconnectPlaceholder(paragraph_, &QComboBox::currentIndexChanged, window_, "applyParagraphStyle(int)");
-    connect(paragraph_, &QComboBox::activated, this, [this](int index) {
-        setParagraphRole(paragraph_->itemData(index).toInt());
-        input_->setFocus();
+    auto* paragraph = window_.paragraphSelector();
+    connect(paragraph, &QComboBox::activated, this, [this, paragraph](int index) {
+        setParagraphRole(paragraph->itemData(index).toInt());
+        canvas_->setFocus();
     });
 
-    bold_ = action(QStringLiteral("actionBold"));
-    italic_ = action(QStringLiteral("actionItalic"));
-    underline_ = action(QStringLiteral("actionUnderline"));
-    const auto bindToggle = [&](QAction* toggle, const char* slot, std::optional<bool> data::TextStyleOverride::* field) {
-        input_->addAction(toggle);
-        bind(toggle, &QAction::triggered, slot, [this, field](bool checked) {
+    const auto bindToggle = [this](QAction* action, std::optional<bool> data::TextStyleOverride::* field) {
+        connect(action, &QAction::triggered, this, [this, field](bool checked) {
             data::TextStyleOverride style;
             style.*field = checked;
             setCharStyle(style);
-            input_->setFocus();
+            canvas_->setFocus();
         });
     };
-    bindToggle(bold_, "applyBold(bool)", &data::TextStyleOverride::bold);
-    bindToggle(italic_, "applyItalic(bool)", &data::TextStyleOverride::italic);
-    bindToggle(underline_, "applyUnderline(bool)", &data::TextStyleOverride::underline);
-
-    auto* formatMenu = requiredChild<QMenu>(window_, QStringLiteral("menuFormat"));
-    auto* insertMenu = new QMenu(QStringLiteral("插入(&I)"), &window_);
-    window_.menuBar()->insertMenu(formatMenu->menuAction(), insertMenu);
-    auto* picture = insertMenu->addAction(QStringLiteral("图片（顺序排列）…"));
-    picture->setObjectName(QStringLiteral("actionInsertImage"));
-    connect(picture, &QAction::triggered, this, [this] { insertImage(data::PlacementMode::Flow); });
-    auto* floating = insertMenu->addAction(QStringLiteral("图片（文字绕排）…"));
-    floating->setObjectName(QStringLiteral("actionInsertFloatingImage"));
-    connect(floating, &QAction::triggered, this, [this] { insertImage(data::PlacementMode::Floating); });
-
-    auto* color = formatMenu->addAction(QStringLiteral("文字颜色…"));
-    color->setObjectName(QStringLiteral("actionTextColor"));
-    connect(color, &QAction::triggered, this, [this] {
+    bindToggle(actions.bold, &data::TextStyleOverride::bold);
+    bindToggle(actions.italic, &data::TextStyleOverride::italic);
+    bindToggle(actions.underline, &data::TextStyleOverride::underline);
+    for (std::size_t i = 0; i < alignments.size(); ++i) {
+        connect(actions.alignment[i], &QAction::triggered, this, [this, i] {
+            session_.setParagraphAlignment(alignments[i]);
+            canvas_->setFocus();
+        });
+    }
+    connect(actions.color, &QAction::triggered, this, [this] {
         const auto chosen = QColorDialog::getColor(session_.currentStyle().color, &window_, QStringLiteral("文字颜色"));
         if (chosen.isValid()) {
             data::TextStyleOverride style;
             style.color = chosen;
             setCharStyle(style);
         }
-        input_->setFocus();
+        canvas_->setFocus();
     });
+    connect(actions.insertImage, &QAction::triggered, this, [this] { insertImage(data::PlacementMode::Flow); });
+    connect(actions.insertFloatingImage, &QAction::triggered, this, [this] {
+        insertImage(data::PlacementMode::Floating);
+    });
+}
 
-    // MainWindow 用 lambda 连接缩放动作。接管后才能按当前滚动值恢复缩放锚点。
-    const auto bindZoom = [this, &action](const QString& name, auto handler) {
-        auto* item = action(name);
-        disconnect(item, QMetaMethod::fromSignal(&QAction::triggered), &window_, QMetaMethod{});
-        connect(item, &QAction::triggered, this, handler);
-    };
-    bindZoom(QStringLiteral("actionZoomIn"), [this] { setZoom(canvas_->zoom() * 1.1); });
-    bindZoom(QStringLiteral("actionZoomOut"), [this] { setZoom(canvas_->zoom() / 1.1); });
-    bindZoom(QStringLiteral("actionZoomActual"), [this] { setZoom(1); });
-    bindZoom(QStringLiteral("actionFitWidth"), [this] {
-        setZoom(canvas_->zoomToFitWidth(scroll_->viewport()->width()));
-    });
+void EditorIntegration::runAction(interaction::EditActionKind kind)
+{
+    interaction::EditAction request;
+    request.kind = kind;
+    session_.action(request);
+}
+
+void EditorIntegration::copyOrCut(bool cut)
+{
+    cancelGesture();
+    if (cut && !session_.state().preedit.text.isEmpty())
+        QGuiApplication::inputMethod()->commit();
+    if (auto mime = cut ? session_.cutSelection() : session_.copySelection())
+        QGuiApplication::clipboard()->setMimeData(mime.release());
+    canvas_->setFocus();
 }
 
 void EditorIntegration::refresh(bool layoutChanged)
 {
-    if (layoutChanged) {
-        window_.updateLayoutData(session_.snapshot(), session_.layout());
-        // v0.2 多页排版：单页结果继续供交互命中使用，画布改由多页结果纵向绘制。
-        if (canvas_)
-            canvas_->setDocumentData(session_.snapshot(), session_.pagedLayout());
-    }
-    if (caret_)
-        caret_->setText(QStringLiteral("光标：%1").arg(session_.state().caret.offset));
+    if (layoutChanged)
+        window_.updateLayoutData(session_.displaySnapshot(), session_.displayLayout(), &session_.displayPagedLayout());
+    refreshContainerFeedback();
+    const auto& state = session_.state();
+    canvas_->setEditorState(state, session_.currentStyle());
+    const bool hasTextCaret = session_.containerSelection().empty() && !state.caret.containerId.isEmpty();
+    window_.showCaretOffset(hasTextCaret ? std::optional<int>(state.caret.offset) : std::nullopt);
     refreshToolbar();
-    if (const auto rect = input_->cursorRectangle(); input_->hasFocus() && rect.isValid()) {
+    if (const auto rect = canvas_->caretRectInWidget(); canvas_->hasFocus() && rect.isValid()) {
         const auto point = rect.center().toPoint();
         scroll_->ensureVisible(point.x(), point.y(), 16, 16);
     }
-    input_->update();
-    input_->refreshInputMethod();
+    canvas_->refreshInputMethod();
 }
 
 void EditorIntegration::refreshToolbar()
 {
-    const auto style = session_.currentStyle();
-    const QSignalBlocker fontBlocker(font_);
-    const QSignalBlocker sizeBlocker(size_);
-    const QSignalBlocker paragraphBlocker(paragraph_);
-    font_->setCurrentFont(QFont(style.fontFamily));
-    size_->setValue(style.fontSizePt);
-    bold_->setChecked(style.bold);
-    italic_->setChecked(style.italic);
-    underline_->setChecked(style.underline);
+    const auto& actions = window_.editorActions();
+    const bool editingText = session_.containerSelection().empty() && !session_.state().caret.containerId.isEmpty();
+    auto* font = window_.fontSelector();
+    auto* size = window_.sizeSelector();
+    auto* paragraph = window_.paragraphSelector();
+    const QSignalBlocker fontBlocker(font);
+    const QSignalBlocker sizeBlocker(size);
+    const QSignalBlocker paragraphBlocker(paragraph);
 
-    int level = 0;
-    if (const auto* paragraph = session_.currentParagraph()) {
-        if (paragraph->role == data::ParagraphRole::Title)
-            level = -1;
-        if (paragraph->role == data::ParagraphRole::Heading)
-            level = paragraph->headingLevel;
+    font->setEnabled(editingText);
+    size->setEnabled(editingText);
+    paragraph->setEnabled(editingText);
+    for (auto* action : {actions.bold, actions.italic, actions.underline, actions.color})
+        action->setEnabled(editingText);
+    for (auto* action : actions.alignment)
+        action->setEnabled(editingText);
+    actions.undo->setEnabled(session_.canUndo());
+    actions.redo->setEnabled(session_.canRedo());
+
+    if (!editingText)
+        return;
+
+    const auto style = session_.currentStyle();
+    const auto selection = session_.currentSelectionStyle();
+    if (session_.state().selection && selection.valid) {
+        if (selection.fontFamily)
+            font->setCurrentFont(QFont(*selection.fontFamily));
+        else
+            font->setCurrentIndex(-1);
+        size->setValue(selection.fontSizePt.value_or(size->minimum()));
+        actions.bold->setChecked(selection.bold.value_or(false));
+        actions.italic->setChecked(selection.italic.value_or(false));
+        actions.underline->setChecked(selection.underline.value_or(false));
+    } else {
+        font->setCurrentFont(QFont(style.fontFamily));
+        size->setValue(style.fontSizePt);
+        actions.bold->setChecked(style.bold);
+        actions.italic->setChecked(style.italic);
+        actions.underline->setChecked(style.underline);
     }
-    paragraph_->setCurrentIndex(paragraph_->findData(level));
+
+    const auto paragraphs = session_.currentParagraphSummary();
+    int levelIndex = -1;
+    if (paragraphs.role == data::ParagraphRole::Body)
+        levelIndex = paragraph->findData(0);
+    else if (paragraphs.role == data::ParagraphRole::Title)
+        levelIndex = paragraph->findData(-1);
+    else if (paragraphs.role == data::ParagraphRole::Heading && paragraphs.headingLevel)
+        levelIndex = paragraph->findData(*paragraphs.headingLevel);
+    paragraph->setCurrentIndex(levelIndex);
+    for (std::size_t i = 0; i < alignments.size(); ++i)
+        actions.alignment[i]->setChecked(paragraphs.alignment == alignments[i]);
+}
+
+void EditorIntegration::refreshContainerFeedback()
+{
+    canvas_->setContainerFeedback(session_.containerSelection(), hovered_, dragPlan_);
+}
+
+bool EditorIntegration::pointerPress(QPointF paperPoint, Qt::KeyboardModifiers modifiers)
+{
+    cancelGesture();
+    const auto page = ui::pageAt(session_.pagedLayout(), paperPoint);
+    if (!page)
+        return false;
+    if (!session_.state().preedit.text.isEmpty())
+        QGuiApplication::inputMethod()->commit();
+
+    using interaction::ContainerHitType;
+    const auto& layout = session_.layout();
+    const auto& snapshot = session_.snapshot();
+    const auto hit = interaction::hitTestScene(paperPoint, layout, snapshot,
+                                                session_.containerSelection(), canvas_->zoom());
+    if (hit.type == ContainerHitType::TextFragment) {
+        session_.clearContainerSelection();
+        return session_.beginSelection(paperPoint, modifiers.testFlag(Qt::ShiftModifier));
+    }
+    if (!isContainerHit(hit)) {
+        if (hit.type == ContainerHitType::GroupBlankArea) {
+            session_.selectContainer(hit.containerId, modifiers.testFlag(Qt::ControlModifier));
+            return true;
+        }
+        session_.clearContainerSelection();
+        if (hit.type == ContainerHitType::PageBlankArea)
+            return session_.beginSelection(paperPoint, modifiers.testFlag(Qt::ShiftModifier));
+        return false;
+    }
+
+    if (modifiers.testFlag(Qt::ControlModifier)) {
+        session_.selectContainer(hit.containerId, true);
+        return true;
+    }
+    const auto paper = ui::canvasPageRect(session_.pagedLayout(), *page);
+    const auto findBox = [&layout, &paper](const data::ContainerId& id) -> const data::ContainerLayout* {
+        const auto it = std::find_if(layout.containers.begin(), layout.containers.end(),
+            [&id, &paper](const auto& box) { return box.containerId == id && paper.intersects(box.rect); });
+        return it == layout.containers.end() ? nullptr : &*it;
+    };
+    const auto* box = findBox(hit.containerId);
+    if (!box)
+        return false;
+    const auto* parent = findBox(box->parentId);
+    const auto node = session_.queryNode(hit.containerId);
+    if (!node)
+        return false;
+
+    auto dragHit = hit;
+    dragHit.parentId = node->parentId.value_or(snapshot.root.id);
+    const auto& pages = session_.pagedLayout();
+    const auto content = pages.pages[*page].contentRect.translated(ui::pageOffset(pages, *page));
+    drag_ = ContainerDrag{dragHit, paperPoint, box->rect, parent ? parent->contentRect : content,
+                          node->node.type, node->node.geometry, node->node.image.displaySize,
+                          node->node.placement, *page, snapshot.revision};
+    session_.selectContainer(hit.containerId);
+    return true;
+}
+
+bool EditorIntegration::pointerMove(QPointF paperPoint, Qt::MouseButtons buttons, Qt::KeyboardModifiers modifiers)
+{
+    using interaction::ContainerDragEngine;
+    using interaction::ContainerHitType;
+    if (!buttons.testFlag(Qt::LeftButton)) {
+        const auto hit = ui::pageAt(session_.pagedLayout(), paperPoint)
+            ? interaction::hitTestScene(paperPoint, session_.layout(), session_.snapshot(),
+                                        session_.containerSelection(), canvas_->zoom())
+            : interaction::ContainerHitResult{};
+        const auto hovered = isContainerHit(hit) ? hit.containerId : data::ContainerId{};
+        if (hovered_ != hovered) {
+            hovered_ = hovered;
+            canvas_->setCursor(hovered_.isEmpty() ? Qt::IBeamCursor : Qt::ArrowCursor);
+            refreshContainerFeedback();
+        }
+        return false;
+    }
+    if (!drag_)
+        return session_.dragSelection(paperPoint);
+    if (drag_->revision != session_.snapshot().revision) {
+        cancelGesture();
+        return true;
+    }
+
+    auto& drag = *drag_;
+    const auto delta = paperPoint - drag.start;
+    const qreal zoom = canvas_->zoom();
+    if (!drag.moved && delta.manhattanLength() * zoom < QApplication::startDragDistance())
+        return true;
+    drag.moved = true;
+    const auto& id = drag.hit.containerId;
+    const auto& snapshot = session_.snapshot();
+    const auto& pages = session_.pagedLayout();
+    const auto targetPage = ui::pageAt(pages, paperPoint);
+    if (!targetPage) {
+        dragPlan_.reset();
+        session_.cancelDrag();
+        refreshContainerFeedback();
+        return true;
+    }
+    const bool inPlace = drag.hit.isHandle() || drag.placement == data::PlacementMode::Floating;
+    const auto pageIndex = inPlace ? drag.page : *targetPage;
+    const auto& scene = session_.layout();
+    data::LayoutResult pageContext;
+    if (pages.pages.size() > 1) {
+        pageContext.pageRect = ui::canvasPageRect(pages, pageIndex);
+        pageContext.contentRect = pages.pages[pageIndex].contentRect.translated(ui::pageOffset(pages, pageIndex));
+        pageContext.containers = scene.containers;
+        pageContext.images = scene.images;
+        std::stable_partition(pageContext.containers.begin(), pageContext.containers.end(),
+            [&pageContext](const auto& box) { return pageContext.pageRect.intersects(box.rect); });
+    }
+    const auto& layout = pages.pages.size() > 1 ? pageContext : scene;
+    auto geometry = drag.geometry;
+    if (drag.type == data::ContainerType::Image) {
+        if (drag.hit.isHandle()) {
+            const auto handle = drag.hit.type;
+            const bool corner = handle == ContainerHitType::ResizeHandleTopLeft ||
+                                handle == ContainerHitType::ResizeHandleTopRight ||
+                                handle == ContainerHitType::ResizeHandleBottomLeft ||
+                                handle == ContainerHitType::ResizeHandleBottomRight;
+            const bool keepAspectRatio = corner != modifiers.testFlag(Qt::ShiftModifier);
+            dragPlan_ = ContainerDragEngine::planImageResize(id, drag.hit.type, drag.rect, drag.imageSize,
+                geometry, delta, drag.parentContent, layout, keepAspectRatio, zoom);
+        } else {
+            dragPlan_ = ContainerDragEngine::planImageMove(id, drag.hit.parentId, drag.rect, delta,
+                                                          paperPoint, layout, snapshot, zoom);
+        }
+    } else if (drag.hit.isHandle()) {
+        dragPlan_ = ContainerDragEngine::planResizeWidth(id, drag.hit.type == ContainerHitType::ResizeHandleLeft,
+            drag.rect, delta, drag.parentContent, layout, snapshot, zoom);
+        geometry.width = dragPlan_->targetRect.width();
+    } else {
+        dragPlan_ = ContainerDragEngine::planContainerMove(id, drag.type, drag.rect, delta,
+                                                           paperPoint, layout, snapshot, zoom);
+    }
+    if (dragPlan_->isValid && drag.placement == data::PlacementMode::Floating && pages.pages.size() > 1) {
+        const auto moveY = dragPlan_->targetRect.top() - drag.rect.top();
+        dragPlan_->localPosition.setY(qMax<qreal>(0, drag.geometry.position.y() + moveY));
+    }
+    if (!session_.previewDrag(id, *dragPlan_, geometry))
+        refreshContainerFeedback();
+    return true;
+}
+
+bool EditorIntegration::pointerRelease(QPointF paperPoint, Qt::KeyboardModifiers modifiers)
+{
+    if (!drag_)
+        return session_.endSelection();
+
+    pointerMove(paperPoint, Qt::LeftButton, modifiers);
+    drag_.reset();
+    dragPlan_.reset();
+    session_.commitDrag();
+    refreshContainerFeedback();
+    return true;
+}
+
+void EditorIntegration::cancelGesture()
+{
+    drag_.reset();
+    dragPlan_.reset();
+    session_.endSelection();
+    session_.cancelDrag();
+    refreshContainerFeedback();
+}
+
+bool EditorIntegration::key(const interaction::KeyInput& input)
+{
+    if (input.key == Qt::Key_Escape) {
+        if (drag_) {
+            cancelGesture();
+            return true;
+        }
+        if (!session_.containerSelection().empty()) {
+            session_.clearContainerSelection();
+            return true;
+        }
+        if (!session_.state().preedit.text.isEmpty())
+            QGuiApplication::inputMethod()->reset();
+    }
+    if (!session_.containerSelection().empty()) {
+        if (input.key == Qt::Key_Delete || input.key == Qt::Key_Backspace)
+            return session_.removeSelectedContainers();
+        return false;
+    }
+    return session_.key(input, {});
+}
+
+bool EditorIntegration::showContextMenu(QPointF paperPoint, QPoint globalPosition)
+{
+    cancelGesture();
+    if (!ui::pageAt(session_.pagedLayout(), paperPoint))
+        return false;
+    if (!session_.state().preedit.text.isEmpty())
+        QGuiApplication::inputMethod()->commit();
+
+    const auto hit = interaction::hitTestScene(paperPoint, session_.layout(), session_.snapshot(),
+                                                session_.containerSelection(), canvas_->zoom());
+    if (isContainerHit(hit) && !session_.containerSelection().isSelected(hit.containerId))
+        session_.selectContainer(hit.containerId);
+    else if (hit.type == interaction::ContainerHitType::TextFragment ||
+             hit.type == interaction::ContainerHitType::PageBlankArea)
+        session_.clearContainerSelection();
+
+    const auto& actions = window_.editorActions();
+    editor::ui::ContextMenuCallbacks callbacks;
+    callbacks.onAddText = [this](const auto& parent) { session_.addContainer(data::ContainerType::Text, parent); };
+    callbacks.onAddGroup = [this](const auto& parent) { session_.addContainer(data::ContainerType::Group, parent); };
+    callbacks.onDeleteSelected = [this] { session_.removeSelectedContainers(); };
+    callbacks.onCut = [action = actions.cut] { action->trigger(); };
+    callbacks.onCopy = [action = actions.copy] { action->trigger(); };
+    callbacks.onPaste = [action = actions.paste] { action->trigger(); };
+    callbacks.onUndo = [action = actions.undo] { action->trigger(); };
+    callbacks.onRedo = [action = actions.redo] { action->trigger(); };
+    contextMenu_ = editor::ui::ContextMenuBuilder::buildMenu(hit, session_.containerSelection(), callbacks,
+                                                           session_.canUndo(), session_.canRedo(), canvas_);
+    contextMenu_->popup(globalPosition);
+    return true;
 }
 
 void EditorIntegration::setCharStyle(const data::TextStyleOverride& style)
@@ -288,50 +515,16 @@ void EditorIntegration::setParagraphRole(int level)
     session_.action(action);
 }
 
-void EditorIntegration::setZoom(qreal zoom)
-{
-    auto* viewport = scroll_->viewport();
-    // 锚点用纸张坐标保存，本身与缩放无关，因此后一次缩放可以直接覆盖前一次。
-    pendingZoomAnchor_ = canvas_->widgetToPaper(canvas_->mapFrom(viewport, QPointF(viewport->rect().center())));
-    canvas_->setZoom(zoom);
-    if (zoom_)
-        zoom_->setText(QStringLiteral("缩放：%1%").arg(qRound(canvas_->zoom() * 100)));
-    // 画布换尺寸后滚动条范围要到本轮布局结束才更新，同步赋值会被旧范围钳掉，
-    // 因此延后一步再恢复锚点。回调只挂一次且只认最新锚点，连续缩放不会被旧回调拉回中途位置。
-    if (!zoomRestorePending_) {
-        zoomRestorePending_ = true;
-        QTimer::singleShot(0, this, [this] { restoreZoomAnchor(); });
-    }
-}
-
-void EditorIntegration::restoreZoomAnchor()
-{
-    zoomRestorePending_ = false;
-    if (!pendingZoomAnchor_)
-        return;
-    const auto anchor = *pendingZoomAnchor_;
-    pendingZoomAnchor_.reset();
-
-    auto* viewport = scroll_->viewport();
-    const auto target = canvas_->mapTo(viewport, canvas_->paperToWidget(anchor)).toPoint();
-    const auto offset = target - viewport->rect().center();
-    auto* horizontal = scroll_->horizontalScrollBar();
-    auto* vertical = scroll_->verticalScrollBar();
-    horizontal->setValue(horizontal->value() + offset.x());
-    vertical->setValue(vertical->value() + offset.y());
-    input_->update();
-    input_->refreshInputMethod();
-}
-
 void EditorIntegration::insertImage(data::PlacementMode placement)
 {
+    cancelGesture();
     QGuiApplication::inputMethod()->commit();
     QStringList patterns;
     for (const auto& format : QImageReader::supportedImageFormats())
         patterns.push_back(QStringLiteral("*.%1").arg(QString::fromLatin1(format)));
     const auto path = QFileDialog::getOpenFileName(&window_, QStringLiteral("插入图片"), {},
         QStringLiteral("图片 (%1)").arg(patterns.join(QLatin1Char(' '))));
-    input_->setFocus();
+    canvas_->setFocus();
     if (path.isEmpty())
         return;
 
@@ -350,6 +543,7 @@ void EditorIntegration::insertImage(data::PlacementMode placement)
 
 void EditorIntegration::exportWord()
 {
+    cancelGesture();
     QGuiApplication::inputMethod()->commit();
     QFileDialog dialog(&window_, QStringLiteral("导出 Word"), QStringLiteral("文档.docx"),
                        QStringLiteral("Word 文档 (*.docx)"));
@@ -368,7 +562,7 @@ void EditorIntegration::exportWord()
             message += QStringLiteral("（容器 %1）").arg(result.containerId);
         window_.statusBar()->showMessage(message, 10000);
     }
-    input_->setFocus();
+    canvas_->setFocus();
 }
 
 } // namespace editor::app

@@ -1,32 +1,46 @@
  #pragma once
 
+#include "ContainerDragEngine.h"
 #include "DocumentSnapshot.h"
+#include "InteractionTypes.h"
 #include "LayoutResult.h"
 #include "PagedLayout.h"
 
 #include <QPointF>
 #include <QTimer>
 #include <QWidget>
-
-namespace editor::interaction {
-class EditorInteraction;
-}
+#include <functional>
 
 class CanvasWidget : public QWidget
 {
     Q_OBJECT
 
 public:
+    struct InputHandlers {
+        std::function<bool(QPointF, Qt::KeyboardModifiers)> press;
+        std::function<bool(QPointF, Qt::MouseButtons, Qt::KeyboardModifiers)> move;
+        std::function<bool(QPointF, Qt::KeyboardModifiers)> release;
+        std::function<bool(const editor::interaction::KeyInput&)> key;
+        std::function<bool(const editor::interaction::ImeInput&)> ime;
+        std::function<void()> focusLost;
+        std::function<bool(QPointF, QPoint)> contextMenu;
+    };
+
     explicit CanvasWidget(QWidget* parent = nullptr);
 
     void setDocumentData(const editor::data::DocumentSnapshot& snapshot,
-                         const editor::data::LayoutResult& result);
+                         const editor::data::LayoutResult& result,
+                         const editor::layout::v02::PagedLayoutResult* pages = nullptr);
+    int pageCount() const;
+    int pageNumberNear(qreal paperY) const;
 
-    // v0.2 多页排版：非空时画布按页纵向堆叠绘制；传入空结果即回到上面的单页路径。
-    void setDocumentData(const editor::data::DocumentSnapshot& snapshot,
-                         const editor::layout::v02::PagedLayoutResult& result);
-
-    void setInteraction(editor::interaction::EditorInteraction* interaction);
+    void setInputHandlers(InputHandlers handlers);
+    void setEditorState(const editor::interaction::InteractionState& state,
+                        const editor::data::TextStyle& style);
+    void setContainerFeedback(const editor::interaction::ContainerSelectionState& selection,
+                              const editor::data::ContainerId& hovered,
+                              const std::optional<editor::interaction::DragDropPlan>& plan);
+    void refreshInputMethod();
 
     void setZoom(qreal zoom);
     qreal zoom() const { return m_zoom; }
@@ -46,6 +60,7 @@ public:
 signals:
     void pointerMoved(const QPointF& paperPoint);
     void caretBlinkChanged(bool visible);
+    void zoomChanged(qreal zoom);
     void zoomWheelRequested(int angleDeltaY, const QPointF& globalPos);
 
 protected:
@@ -53,6 +68,7 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void focusInEvent(QFocusEvent* event) override;
@@ -63,29 +79,30 @@ protected:
 private:
     void rebuildGeometry();
     QRectF contentAreaInPaper() const;
-    void paintContent(QPainter& painter) const;
+    void paintPaper(QPainter& painter, const QRectF& paper) const;
+    void paintPaged(QPainter& painter, const QPaintEvent& event) const;
+    void paintContent(QPainter& painter, const std::vector<editor::data::TextFragment>& fragments,
+                      const std::vector<editor::data::ImageLayout>& images) const;
     void paintSelectionAndCaret(QPainter& painter) const;
-    void paintLayoutBoxes(QPainter& painter) const;
-    void paintOverflowMark(QPainter& painter) const;
-    void updateBlinkTimer();
-
-    // v0.2 多页排版渲染。以下声明均为新增，上面的单页实现保持原样。
-    QRectF firstPageRectInPaper() const;
-    qreal pageStrideInPaper() const;
-    QRectF pagedAreaInPaper() const;
-    void paintPaged(QPainter& painter) const;
-    void paintPagedPage(QPainter& painter, const editor::layout::v02::LayoutPage& page,
-                        const QRectF& visibleInPage) const;
-    // 多页路径下逐页绘制排版框，样式与单页 paintLayoutBoxes 保持一致。
-    void paintPagedLayoutBoxes(QPainter& painter, const editor::layout::v02::LayoutPage& page) const;
-    // 多页路径下逐页标记内容溢出，判定与样式与单页 paintOverflowMark 保持一致。
-    void paintPagedOverflowMark(QPainter& painter, const editor::layout::v02::LayoutPage& page) const;
+    void paintContainerFeedback(QPainter& painter) const;
+    void paintLayoutBoxes(QPainter& painter, const std::vector<editor::data::ContainerLayout>& containers,
+                          const std::vector<editor::data::TextFragment>& fragments,
+                          const std::vector<editor::data::ImageLayout>& images, const QRectF& bounds) const;
+    void paintOverflowMark(QPainter& painter, const QRectF& page, const QRectF& bounds) const;
+    QFont preeditFont() const;
+    QRectF caretOnPaper() const;
+    QRectF rectToWidget(const QRectF& paperRect) const;
 
     editor::data::DocumentSnapshot m_snapshot;
     editor::data::LayoutResult m_result;
-    editor::layout::v02::PagedLayoutResult m_paged;   // 非空表示多页路径
+    editor::layout::v02::PagedLayoutResult m_paged;
 
-    editor::interaction::EditorInteraction* m_interaction = nullptr;
+    InputHandlers m_input;
+    editor::interaction::InteractionState m_editorState;
+    editor::data::TextStyle m_editorStyle;
+    editor::interaction::ContainerSelectionState m_containerSelection;
+    editor::data::ContainerId m_hoveredContainer;
+    std::optional<editor::interaction::DragDropPlan> m_dragPlan;
 
     qreal m_zoom = 1.0;
     QPointF m_origin;
@@ -97,5 +114,4 @@ private:
     static constexpr int kCanvasMargin = 36;
     static constexpr qreal kFallbackPaperWidth = 760;
     static constexpr qreal kFallbackPaperHeight = 1000;
-    static constexpr qreal kPageGapInPaper = 24;   // v0.2 多页：页与页之间的纸张间距
 };
