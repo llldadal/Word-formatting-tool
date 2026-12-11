@@ -586,6 +586,8 @@ void CanvasWidget::paintPaged(QPainter& painter) const
         if (m_showBoxes) {
             paintPagedLayoutBoxes(painter, m_paged.pages[index]);
         }
+        // 与单页路径一致：溢出标记始终参与，不受"显示排版框"开关影响。
+        paintPagedOverflowMark(painter, m_paged.pages[index]);
         painter.restore();
     }
 }
@@ -615,6 +617,34 @@ void CanvasWidget::paintPagedLayoutBoxes(QPainter& painter,
     painter.setPen(QPen(QColor(0x9b, 0x51, 0xe0, 220), qMax(1.0 / m_zoom, 0.6), Qt::DashDotLine));
     painter.drawRect(page.layoutBounds);
 
+    painter.restore();
+}
+
+// 多页路径的溢出标记：某页内容的包围盒顶破该页纸张就描红框。
+// 排版模块把超宽、超高的行留在原页（而不是裁掉），这类页正是要靠这个红框暴露出来。
+void CanvasWidget::paintPagedOverflowMark(QPainter& painter,
+                                          const editor::layout::v02::LayoutPage& page) const
+{
+    if (!page.layoutBounds.isValid() || !page.pageRect.isValid()) {
+        return;
+    }
+
+    constexpr qreal kEpsilon = 0.5;
+    const QRectF& paper = page.pageRect;
+    const QRectF& bounds = page.layoutBounds;
+
+    const bool overflows = bounds.bottom() > paper.bottom() + kEpsilon
+        || bounds.right() > paper.right() + kEpsilon
+        || bounds.left() < paper.left() - kEpsilon
+        || bounds.top() < paper.top() - kEpsilon;
+    if (!overflows) {
+        return;
+    }
+
+    painter.save();
+    painter.setPen(QPen(QColor(0xe0, 0x4b, 0x3d, 220), qMax(1.2 / m_zoom, 0.7), Qt::DashLine));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawRect(paper);
     painter.restore();
 }
 

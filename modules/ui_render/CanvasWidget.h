@@ -78,6 +78,8 @@ private:
                         const QRectF& visibleInPage) const;
     // 多页路径下逐页绘制排版框，样式与单页 paintLayoutBoxes 保持一致。
     void paintPagedLayoutBoxes(QPainter& painter, const editor::layout::v02::LayoutPage& page) const;
+    // 多页路径下逐页标记内容溢出，判定与样式与单页 paintOverflowMark 保持一致。
+    void paintPagedOverflowMark(QPainter& painter, const editor::layout::v02::LayoutPage& page) const;
 
     editor::data::DocumentSnapshot m_snapshot;
     editor::data::LayoutResult m_result;
