@@ -22,8 +22,6 @@ add_subdirectory("${editor_root}" core)
 add_library(EditorApplication STATIC
     EditorSession.h
     EditorSession.cpp
-    EditorInput.h
-    EditorInput.cpp
     EditorIntegration.h
     EditorIntegration.cpp
 )

@@ -1,4 +1,5 @@
 #include "ContainerOverlay.h"
+#include "Theme.h"
 
 #include <QFont>
 #include <QPen>
@@ -33,7 +34,7 @@ void ContainerOverlay::paintSelection(
     const qreal penWidth = 1.5 / safeZoom;
     const qreal handleW = 6.0 / safeZoom;
     const qreal handleH = 14.0 / safeZoom;
-    const QColor themeBlue(47, 128, 237);
+    const auto& themeBlue = theme::Accent;
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, false);
@@ -140,7 +141,7 @@ void ContainerOverlay::paintHoverBorder(
             const qreal safeZoom = qMax(0.1, zoom);
             painter.save();
             painter.setRenderHint(QPainter::Antialiasing, false);
-            QPen hoverPen(QColor(47, 128, 237, 120), 1.0 / safeZoom, Qt::DashLine);
+            QPen hoverPen(theme::Hover, 1.0 / safeZoom, Qt::DashLine);
             painter.setPen(hoverPen);
             painter.setBrush(Qt::NoBrush);
             painter.drawRect(box.rect);
@@ -173,16 +174,16 @@ void ContainerOverlay::paintEmptyPlaceholder(
                           boxW, boxH);
 
     // 弱灰色虚线框
-    QPen dashPen(QColor(189, 195, 199), 1.5 / safeZoom, Qt::DashLine);
+    QPen dashPen(theme::BorderStrong, 1.5 / safeZoom, Qt::DashLine);
     painter.setPen(dashPen);
-    painter.setBrush(QColor(248, 249, 250, 160));
+    painter.setBrush(theme::Chrome);
     painter.drawRoundedRect(centerBox, 6.0 / safeZoom, 6.0 / safeZoom);
 
     // 居中引导文案
     QFont font(QStringLiteral("Microsoft YaHei"));
     font.setPixelSize(qMax(1, qRound(13.0)));
     painter.setFont(font);
-    painter.setPen(QColor(127, 140, 141));
+    painter.setPen(theme::Muted);
     painter.drawText(centerBox, Qt::AlignCenter, QStringLiteral("页面为空\n右键点击此处新增文本容器"));
 
     painter.restore();

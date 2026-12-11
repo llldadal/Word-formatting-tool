@@ -1,6 +1,7 @@
 #include "CanvasWidget.h"
 #include "EditorIntegration.h"
 #include "MainWindow.h"
+#include "PageCanvasGeometry.h"
 #include "TestFixtures.h"
 #include "TextBoundary.h"
 #include "ZipWriter.h"
@@ -16,14 +17,21 @@
 #include <QFontComboBox>
 #include <QImage>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSlider>
+#include <QStackedWidget>
 #include <QStatusBar>
+#include <QStringList>
+#include <QTabBar>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QToolBar>
+#include <QToolButton>
+#include <QWheelEvent>
 
 #include <algorithm>
 
@@ -513,20 +521,250 @@ void testRealLayouts(MainWindow& window, app::EditorSession& session, QWidget& i
 
     check(session.loadSnapshot(editor::testing::makeLayoutCase(QStringLiteral("08")).document),
           "Failed to load the overflow case");
-    check(session.layout().layoutBounds.bottom() > session.layout().pageRect.bottom() &&
-          canvas->height() > session.layout().pageRect.height() * canvas->zoom(),
-          "Canvas clipped the overflow at the paper edge");
-    auto* vertical = scroll->verticalScrollBar();
-    vertical->setValue(vertical->maximum() / 2);
-    const auto paperAtCenter = [&] {
-        return canvas->widgetToPaper(canvas->mapFrom(scroll->viewport(), QPointF(scroll->viewport()->rect().center())));
-    };
-    const qreal yBefore = paperAtCenter().y();
-    action(window, "actionZoomIn").trigger();
-    check(qAbs(paperAtCenter().y() - yBefore) < 2, "Zoom lost the scroll anchor");
+    const auto& pages = session.pagedLayout();
+    check(pages.pages.size() > 1 && canvas->pageCount() == static_cast<int>(pages.pages.size()),
+          "The paged canvas must show the continuation of the old single-page overflow case");
+    const auto lastPaper = editor::ui::canvasPageRect(pages, pages.pages.size() - 1);
+    check(canvas->paperToWidget(lastPaper.bottomRight()).y() < canvas->height(),
+          "The canvas must include the entire last page");
     const auto path = output.filePath(QStringLiteral("overflow.docx"));
     check(session.exportTo(path).status == io::DocxExportStatus::CompatibilityError && !QFile::exists(path),
           "Export must report the overflow compatibility error without writing a file");
+}
+
+void testRibbonAndZoom(MainWindow& window, app::EditorSession& session)
+{
+    auto& canvas = *window.canvas();
+    auto* tabs = window.findChild<QTabBar*>(QStringLiteral("ribbonTabs"));
+    auto* pages = window.findChild<QStackedWidget*>(QStringLiteral("ribbonPages"));
+    auto* slider = window.findChild<QSlider*>(QStringLiteral("zoomSlider"));
+    auto* exportButton = window.findChild<QToolButton*>(QStringLiteral("exportButton"));
+    check(tabs && pages && slider && exportButton && tabs->count() == 3,
+          "The ribbon, export button and zoom slider must be present");
+    check(exportButton->defaultAction() == &action(window, "actionExportWord") &&
+          !exportButton->icon().pixmap(16, 16).isNull(), "The export button must share a visible action");
+    tabs->setCurrentIndex(1);
+    check(pages->currentIndex() == 1, "The Insert tab must show the insertion tools");
+    tabs->setCurrentIndex(2);
+    check(pages->currentIndex() == 2, "The View tab must show the view tools");
+    tabs->setCurrentIndex(0);
+
+    check(session.newDocument(), "Could not prepare the ribbon test");
+    sendKey(canvas, Qt::Key_unknown, {}, QStringLiteral("ABCDEFGH"));
+    sendKey(canvas, Qt::Key_E, Qt::ControlModifier);
+    check(session.currentParagraph()->format.alignment == data::ParagraphAlignment::Center &&
+          action(window, "actionAlignCenter").isChecked(),
+          "The canvas Ctrl+E shortcut must apply and display paragraph alignment");
+    sendKey(canvas, Qt::Key_E, Qt::ControlModifier);
+    check(action(window, "actionAlignCenter").isChecked(),
+          "Clicking the active alignment must leave it selected");
+
+    for (const auto key : {Qt::Key_E, Qt::Key_R}) {
+        sendKey(canvas, key, Qt::ControlModifier);
+        const auto& result = session.layout();
+        const auto& fragment = result.textFragments.front();
+        const auto line = result.textLayouts.at(fragment.layoutIndex)->lineAt(fragment.lineIndex);
+        const auto start = canvas.paperToWidget({line.cursorToX(line.textStart() + 2), fragment.rect.center().y()});
+        const auto end = canvas.paperToWidget({line.cursorToX(line.textStart() + 5), fragment.rect.center().y()});
+
+        clickAt(canvas, start);
+        check(session.state().caret.offset == 2 && qAbs(cursorRectangle(canvas).left() - start.x()) < 1.0,
+              "Click and IME cursor must agree with the glyph position on a centered or right-aligned line");
+        sendMouse(canvas, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(canvas, QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+        sendMouse(canvas, QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+        const auto& selection = session.state().selection;
+        check(selection && selection->range.start == 2 && selection->range.end == 5 &&
+              selection->rects.size() == 1 &&
+              qAbs(canvas.paperToWidget(selection->rects.front().topLeft()).x() - start.x()) < 1.0 &&
+              qAbs(canvas.paperToWidget(selection->rects.front().topRight()).x() - end.x()) < 1.0,
+              "The canvas selection must cover the glyphs on a centered or right-aligned line");
+    }
+
+    slider->setValue(200);
+    QApplication::processEvents();
+    auto* scroll = window.scrollArea();
+    auto* viewport = scroll->viewport();
+    scroll->horizontalScrollBar()->setValue(180);
+    scroll->verticalScrollBar()->setValue(220);
+    const QPointF point(260, 180);
+    const auto paper = canvas.widgetToPaper(canvas.mapFrom(viewport, point));
+    QWheelEvent wheel(point, viewport->mapToGlobal(point), {}, QPoint(0, 120), Qt::NoButton,
+                      Qt::ControlModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(viewport, &wheel);
+    QApplication::processEvents();
+    const auto after = canvas.widgetToPaper(canvas.mapFrom(viewport, point));
+    check(qRound(canvas.zoom() * 100) == 220 && slider->value() == 220 &&
+          (after - paper).manhattanLength() < 1.0,
+          "Ctrl+wheel must zoom once, keep the cursor anchor, and update the slider");
+    action(window, "actionZoomActual").trigger();
+    check(slider->value() == 100, "Actual Size must update the slider");
+}
+
+void testPagedEditing(MainWindow& window, app::EditorSession& session, const QTemporaryDir& output)
+{
+    auto& canvas = *window.canvas();
+    action(window, "actionZoomActual").trigger();
+    check(session.newDocument(), "Could not create the paged editing fixture");
+    auto snapshot = session.snapshot();
+    snapshot.page.size = QSizeF(540, 460);
+    snapshot.page.margins = QMarginsF(30, 30, 30, 30);
+    check(session.loadSnapshot(snapshot) && canvas.pageCount() == 1, "An empty document must display one paper");
+
+    QStringList rows;
+    for (int i = 1; i <= 40; ++i)
+        rows.append(QStringLiteral("Row %1  ABCDEFGHIJKLMNOP").arg(i, 2, 10, QLatin1Char('0')));
+    sendKey(canvas, Qt::Key_unknown, {}, rows.join(QLatin1Char('\n')));
+    check(session.pagedLayout().pages.size() == 3 && canvas.pageCount() == 3,
+          "Typing forty rows must fill three pages");
+    auto* pageLabel = window.findChild<QLabel*>(QStringLiteral("pageStatus"));
+    check(pageLabel && pageLabel->text().contains(QStringLiteral("/ 3")), "The page count must reach the status bar");
+
+    const auto& pages = session.pagedLayout();
+    const auto first = pages.pages[0].textFragments.back();
+    const auto second = pages.pages[1].textFragments.front();
+    const auto target = pages.pages[1].textFragments.at(3);
+    const auto offset = editor::ui::pageOffset(pages, 1);
+
+    const auto pointAt = [&](const data::TextFragment& fragment, std::size_t pageIndex, int inside) {
+        const auto& result = session.pagedLayout();
+        const auto line = result.textLayouts.at(fragment.layoutIndex)->lineAt(fragment.lineIndex);
+        QPointF paper(line.cursorToX(line.textStart() + inside), fragment.rect.center().y());
+        return canvas.paperToWidget(paper + editor::ui::pageOffset(result, pageIndex));
+    };
+    auto* scroll = window.scrollArea();
+    const auto targetWidget = pointAt(target, 1, 3);
+    scroll->ensureVisible(qRound(targetWidget.x()), qRound(targetWidget.y()));
+    clickAt(canvas, targetWidget);
+    check(session.state().caret.offset == target.sourceRange.start + 3 &&
+          qAbs(cursorRectangle(canvas).center().y() - targetWidget.y()) < 1.0,
+          "Page-two click and caret must resolve to the displayed glyph");
+    const QString marker = QStringLiteral("分页实测");
+    QInputMethodEvent preedit(marker, {});
+    QApplication::sendEvent(&canvas, &preedit);
+    check(session.state().preedit.text == marker &&
+          qAbs(cursorRectangle(canvas).center().y() - targetWidget.y()) < 2.0,
+          "The candidate caret must stay on the selected line on page two");
+    QInputMethodEvent commit;
+    commit.setCommitString(marker);
+    QApplication::sendEvent(&canvas, &commit);
+    check(currentText(session).text.indexOf(marker) == target.sourceRange.start + 3 &&
+          session.state().caret.offset == target.sourceRange.start + 3 + marker.size() &&
+          canvas.pageNumberNear(session.state().caret.rect.center().y()) == 2,
+          "IME must write at the click and move the visible caret to the end of the committed text");
+
+    const auto beforeBreak = pointAt(first, 0, 3);
+    const auto afterBreak = pointAt(second, 1, 3);
+    clickAt(canvas, afterBreak);
+    sendKey(canvas, Qt::Key_Up);
+    check(qAbs(session.state().caret.rect.top() - first.rect.top()) < 1.0,
+          "Up from the first row of page two must cross the page gap");
+    sendKey(canvas, Qt::Key_Down);
+    check(qAbs(session.state().caret.rect.top() - (second.rect.top() + offset.y())) < 1.0,
+          "Down from the last row of page one must return to page two");
+
+    sendMouse(canvas, QEvent::MouseButtonPress, beforeBreak, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(canvas, QEvent::MouseMove, afterBreak, Qt::NoButton, Qt::LeftButton);
+    sendMouse(canvas, QEvent::MouseButtonRelease, afterBreak, Qt::LeftButton, Qt::NoButton);
+    const auto& selection = session.state().selection;
+    check(selection && selection->range.start == first.sourceRange.start + 3 &&
+          selection->range.end == second.sourceRange.start + 3 && selection->rects.size() == 2 &&
+          canvas.pageNumberNear(selection->rects.front().center().y()) == 1 &&
+          canvas.pageNumberNear(selection->rects.back().center().y()) == 2,
+          "Dragging across a page break must select one source range with geometry on both pages");
+
+    const auto path = output.filePath(QStringLiteral("paginated.docx"));
+    check(session.exportTo(path).ok() && readDocumentXml(path).contains(marker.toUtf8()),
+          "Text spanning the display pages must export to an editable DOCX paragraph stream");
+
+    auto* viewport = scroll->viewport();
+    const QPointF center(viewport->rect().center());
+    const auto centerY = [&] { return canvas.widgetToPaper(canvas.mapFrom(viewport, center)).y(); };
+    scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum() / 2);
+    check(canvas.pageNumberNear(centerY()) == 2, "The zoom anchor fixture must start on page two");
+    const auto beforeZoom = centerY();
+    action(window, "actionZoomIn").trigger();
+    check(qAbs(centerY() - beforeZoom) < 2.0, "Zoom must retain the page-two scroll anchor");
+    action(window, "actionZoomActual").trigger();
+
+    sendKey(canvas, Qt::Key_A, Qt::ControlModifier);
+    sendKey(canvas, Qt::Key_Backspace);
+    check(currentText(session).text.isEmpty() && canvas.pageCount() == 1 &&
+          pageLabel->text().contains(QStringLiteral("/ 1")),
+          "Deleting the document text must reflow from three pages to one");
+
+    sendKey(canvas, Qt::Key_unknown, {}, QStringLiteral("long paragraph wraps on multiple pages ").repeated(75));
+    const auto& wrapped = session.pagedLayout();
+    check(wrapped.pages.size() >= 2, "Boundary fixture must wrap one paragraph across pages");
+    const auto& previous = wrapped.pages[0].textFragments.back();
+    const auto& next = wrapped.pages[1].textFragments.front();
+    check(previous.containerId == next.containerId && previous.sourceRange.end == next.sourceRange.start,
+          "Both sides of the page break must share the same source offset");
+    const auto laterY = next.rect.center().y() + editor::ui::pageOffset(wrapped, 1).y();
+    const edit::Hit pageEnd{previous.containerId, previous.sourceRange.end, previous.rect.center().y()};
+    const edit::Hit pageStart{next.containerId, next.sourceRange.start, laterY};
+    session.select(pageEnd, pageEnd);
+    check(canvas.pageNumberNear(session.state().caret.rect.center().y()) == 1,
+          "The shared source offset must be drawn at the end of page one when selected there");
+    session.select(pageStart, pageStart);
+    check(canvas.pageNumberNear(session.state().caret.rect.center().y()) == 2,
+          "The same source offset must be drawn at the beginning of page two when selected there");
+}
+
+void testObjectDragAndRichClipboard(MainWindow& window, app::EditorSession& session)
+{
+    auto& canvas = *window.canvas();
+    check(session.newDocument(), "Could not prepare the clipboard test");
+    sendKey(canvas, Qt::Key_unknown, {}, QStringLiteral("样式"));
+    sendKey(canvas, Qt::Key_A, Qt::ControlModifier);
+    sendKey(canvas, Qt::Key_B, Qt::ControlModifier);
+    sendKey(canvas, Qt::Key_C, Qt::ControlModifier);
+    check(QApplication::clipboard()->mimeData()->hasFormat(QString::fromLatin1(edit::kRichTextMimeType)),
+          "Copy must place the editor's rich text on the system clipboard");
+    sendKey(canvas, Qt::Key_End);
+    sendKey(canvas, Qt::Key_V, Qt::ControlModifier);
+    check(currentText(session).text == QStringLiteral("样式样式") &&
+          edit::inspectSelectionStyle(session.snapshot(), session.state().caret.containerId, {2, 4}).bold == true,
+          "Pasted text must keep its copied character style");
+
+    auto* mime = new QMimeData;
+    QImage picture(240, 160, QImage::Format_RGB32);
+    picture.fill(Qt::blue);
+    mime->setImageData(picture);
+    QApplication::clipboard()->setMimeData(mime);
+    sendKey(canvas, Qt::Key_V, Qt::ControlModifier);
+    check(session.layout().images.size() == 1 && session.containerSelection().count() == 1,
+          "Pasting a system image must add and select a real image");
+    const auto id = session.containerSelection().selectedIds.front();
+    const auto original = session.queryNode(id)->node.image;
+    const auto start = canvas.paperToWidget(session.layout().images.front().rect.bottomLeft());
+    const auto end = start + QPointF(-45, 36);
+    const auto revision = session.snapshot().revision;
+    const auto drag = [&] {
+        sendMouse(canvas, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(canvas, QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+        check(session.snapshot().revision == revision && session.displaySnapshot().revision != revision &&
+              session.displayLayout().documentRevision == session.displaySnapshot().revision,
+              "Drag must show a paired preview without editing the committed document");
+    };
+    drag();
+    sendKey(canvas, Qt::Key_Escape);
+    sendMouse(canvas, QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+    check(session.displaySnapshot().revision == revision && session.queryNode(id)->node.image.displaySize == original.displaySize,
+          "Escape must discard the drag without changing the image");
+
+    drag();
+    sendMouse(canvas, QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+    const auto resized = session.queryNode(id)->node.image;
+    check(session.snapshot().revision == revision + 1 &&
+          resized.resourceId == original.resourceId && resized.displaySize.width() > original.displaySize.width(),
+          "A successful resize must commit once and preserve the image resource");
+    action(window, "actionUndo").trigger();
+    check(session.queryNode(id)->node.image.displaySize == original.displaySize,
+          "One undo must reverse the entire resize");
+    action(window, "actionRedo").trigger();
+    check(session.queryNode(id)->node.image.displaySize == resized.displaySize,
+          "Redo must restore the resize");
 }
 
 } // namespace
@@ -539,8 +777,10 @@ int main(int argc, char** argv)
     app::EditorIntegration integration(window);
     window.show();
     QApplication::processEvents();
-    auto* input = window.findChild<QWidget*>(QStringLiteral("editorInput"));
-    check(input != nullptr, "Missing the input widget");
+    auto* input = window.canvas();
+    check(input != nullptr && !input->focusProxy() &&
+          !input->findChild<QWidget*>(QStringLiteral("editorInput")),
+          "The real canvas must receive input directly");
 
     const QTemporaryDir output(QApplication::applicationDirPath() + QStringLiteral("/editor-test-XXXXXX"));
     check(output.isValid(), "Could not create a temporary directory for DOCX files");
@@ -553,6 +793,9 @@ int main(int argc, char** argv)
     testRejectedBatch();
     testInsertImages(window, session, *input, output);
     testRealLayouts(window, session, *input, output);
+    testRibbonAndZoom(window, session);
+    testObjectDragAndRichClipboard(window, session);
+    testPagedEditing(window, session, output);
     check(session.newDocument() &&
           session.exportTo(output.filePath(QStringLiteral("missing/failure.docx"))).status == io::DocxExportStatus::IoError,
           "An invalid export path must return an IO error");

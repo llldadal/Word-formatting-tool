@@ -1,11 +1,23 @@
 #include "CanvasWidget.h"
 
+#include "ContainerOverlay.h"
+#include "HitTest.h"
+#include "PageCanvasGeometry.h"
+#include "InteractionController.h"
+#include "Selection.h"
+#include "TextBoundary.h"
+#include "Theme.h"
+
+#include <QAction>
+#include <QContextMenuEvent>
 #include <QFocusEvent>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QFontMetricsF>
+#include <QInputMethod>
 #include <QInputMethodEvent>
 #include <QMouseEvent>
+#include <QPaintEvent>
 #include <QPainter>
 #include <QStyleHints>
 #include <QTextLayout>
@@ -14,6 +26,7 @@
 #include <cmath>
 
 using namespace editor::data;
+namespace theme = editor::ui::theme;
 
 CanvasWidget::CanvasWidget(QWidget* parent)
     : QWidget(parent)
@@ -29,40 +42,62 @@ CanvasWidget::CanvasWidget(QWidget* parent)
     connect(&m_blinkTimer, &QTimer::timeout, this, [this]() {
         m_caretVisible = !m_caretVisible;
         emit caretBlinkChanged(m_caretVisible);
-        if (m_interaction) {
-            update();
-        }
+        update(caretRectInWidget().toAlignedRect().adjusted(-2, -2, 2, 2));
     });
 }
 
-void CanvasWidget::setDocumentData(const DocumentSnapshot& snapshot, const LayoutResult& result)
+void CanvasWidget::setDocumentData(const DocumentSnapshot& snapshot, const LayoutResult& result,
+                                   const editor::layout::v02::PagedLayoutResult* pages)
 {
+    Q_ASSERT(!pages || pages->documentRevision == snapshot.revision);
     m_snapshot = snapshot;
     m_result = result;
+    m_paged = pages ? *pages : editor::layout::v02::PagedLayoutResult{};
     rebuildGeometry();
     update();
 }
 
-void CanvasWidget::setDocumentData(const DocumentSnapshot& snapshot,
-                                   const editor::layout::v02::PagedLayoutResult& result)
+int CanvasWidget::pageCount() const
 {
-    m_snapshot = snapshot;
-    m_paged = result;
-    // 多页路径接管绘制后，单页结果只保留版本一致性，避免版本校验误伤。
-    m_result = LayoutResult();
-    m_result.documentRevision = snapshot.revision;
-    if (!m_paged.pages.empty()) {
-        m_result.pageRect = m_paged.pages.front().pageRect;
-        m_result.contentRect = m_paged.pages.front().contentRect;
-    }
-    rebuildGeometry();
+    return qMax(1, static_cast<int>(m_paged.pages.size()));
+}
+
+int CanvasWidget::pageNumberNear(qreal paperY) const
+{
+    if (m_paged.pages.size() < 2)
+        return 1;
+    const auto stride = editor::ui::pageOffset(m_paged, 1).y();
+    const qreal page = std::floor((paperY + editor::ui::pageGap / 2) / stride);
+    return static_cast<int>(qBound<qreal>(0, page, pageCount() - 1)) + 1;
+}
+
+void CanvasWidget::setInputHandlers(InputHandlers handlers)
+{
+    m_input = std::move(handlers);
+}
+
+void CanvasWidget::setEditorState(const editor::interaction::InteractionState& state,
+                                  const TextStyle& style)
+{
+    m_editorState = state;
+    m_editorStyle = style;
+    setCaretBlinking(hasFocus() && caretOnPaper().isValid() && state.preedit.text.isEmpty());
     update();
 }
 
-void CanvasWidget::setInteraction(editor::interaction::EditorInteraction* interaction)
+void CanvasWidget::refreshInputMethod()
 {
-    m_interaction = interaction;
-    // updateBlinkTimer(); // 暂时注释，等真实交互模块接入后再打开
+    if (hasFocus())
+        QGuiApplication::inputMethod()->update(Qt::ImQueryInput | Qt::ImAnchorRectangle);
+}
+
+void CanvasWidget::setContainerFeedback(const editor::interaction::ContainerSelectionState& selection,
+                                        const ContainerId& hovered,
+                                        const std::optional<editor::interaction::DragDropPlan>& plan)
+{
+    m_containerSelection = selection;
+    m_hoveredContainer = hovered;
+    m_dragPlan = plan;
     update();
 }
 
@@ -75,6 +110,7 @@ void CanvasWidget::setZoom(qreal zoom)
     m_zoom = zoom;
     rebuildGeometry();
     update();
+    emit zoomChanged(m_zoom);
 }
 
 void CanvasWidget::setShowLayoutBoxes(bool show)
@@ -93,10 +129,39 @@ QPointF CanvasWidget::widgetToPaper(const QPointF& widgetPoint) const
     return (widgetPoint - m_origin) / m_zoom;
 }
 
+QRectF CanvasWidget::rectToWidget(const QRectF& paperRect) const
+{
+    if (!paperRect.isValid())
+        return {};
+    return {paperToWidget(paperRect.topLeft()), paperRect.size() * m_zoom};
+}
+
+QFont CanvasWidget::preeditFont() const
+{
+    QFont font(m_editorStyle.fontFamily);
+    font.setPixelSize(qMax(1, qRound(m_editorStyle.fontSizePt * DocumentUnitsPerInch / 72)));
+    font.setBold(m_editorStyle.bold);
+    font.setItalic(m_editorStyle.italic);
+    return font;
+}
+
+QRectF CanvasWidget::caretOnPaper() const
+{
+    if (!m_containerSelection.empty())
+        return {};
+    const auto& preedit = m_editorState.preedit;
+    if (preedit.text.isEmpty() || !preedit.rect.isValid())
+        return m_editorState.caret.rect;
+    auto rect = preedit.rect;
+    const QFontMetricsF metrics(preeditFont());
+    rect.translate(metrics.horizontalAdvance(preedit.text.left(preedit.cursorInPreedit)), 0);
+    rect.setHeight(qMax(rect.height(), metrics.height()));
+    return rect;
+}
+
 QRectF CanvasWidget::caretRectInWidget() const
 {
-    // 暂时返回空，等真实交互模块接入后，换成 m_interaction->caretRectangle()
-    return QRectF();
+    return rectToWidget(caretOnPaper());
 }
 
 void CanvasWidget::resetCaretBlink()
@@ -115,9 +180,7 @@ void CanvasWidget::resetCaretBlink()
     if (!wasVisible) {
         emit caretBlinkChanged(true);
     }
-    if (m_interaction) {
-        update();
-    }
+    update(caretRectInWidget().toAlignedRect().adjusted(-2, -2, 2, 2));
 }
 
 void CanvasWidget::setCaretBlinking(bool active)
@@ -135,10 +198,6 @@ void CanvasWidget::setCaretBlinking(bool active)
 
 QRectF CanvasWidget::contentAreaInPaper() const
 {
-    if (!m_paged.pages.empty()) {
-        return pagedAreaInPaper();
-    }
-
     const QRectF page = m_result.pageRect.isValid()
         ? m_result.pageRect
         : QRectF(0, 0, kFallbackPaperWidth, kFallbackPaperHeight);
@@ -185,58 +244,86 @@ void CanvasWidget::rebuildGeometry()
     setFixedSize(contentWidth + 2 * kCanvasMargin, contentHeight + 2 * kCanvasMargin);
 }
 
-void CanvasWidget::paintEvent(QPaintEvent*)
+void CanvasWidget::paintEvent(QPaintEvent* event)
 {
-    if (!m_paged.pages.empty()) {
-        QPainter painter(this);
-        paintPaged(painter);
-        return;
-    }
-
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.fillRect(event->rect(), theme::Canvas);
 
-    painter.fillRect(rect(), QColor(0xd9, 0xdc, 0xe0));
+    if (m_result.documentRevision != m_snapshot.revision)
+        return;
 
-    const QRectF page = m_result.pageRect;
-    const QRectF pageWidget(paperToWidget(page.topLeft()),
-                            QSizeF(page.width() * m_zoom, page.height() * m_zoom));
-
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(0, 0, 0, 38));
-    painter.drawRoundedRect(pageWidget.translated(4, 5), 2, 2);
-    painter.setBrush(Qt::white);
-    painter.drawRoundedRect(pageWidget, 2, 2);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(QColor(0xbf, 0xc5, 0xcb), 1));
-    painter.drawRoundedRect(pageWidget, 2, 2);
+    if (m_paged.pages.empty()) {
+        paintPaper(painter, m_result.pageRect);
+        painter.save();
+        painter.translate(m_origin);
+        painter.scale(m_zoom, m_zoom);
+        paintContent(painter, m_result.textFragments, m_result.images);
+        if (m_showBoxes)
+            paintLayoutBoxes(painter, m_result.containers, m_result.textFragments,
+                             m_result.images, m_result.layoutBounds);
+        paintOverflowMark(painter, m_result.pageRect, m_result.layoutBounds);
+        painter.restore();
+    } else {
+        paintPaged(painter, *event);
+    }
 
     painter.save();
     painter.translate(m_origin);
     painter.scale(m_zoom, m_zoom);
-    paintContent(painter);
     paintSelectionAndCaret(painter);
-    if (m_showBoxes) {
-        paintLayoutBoxes(painter);
-    }
-    paintOverflowMark(painter);
+    paintContainerFeedback(painter);
     painter.restore();
 }
 
-void CanvasWidget::paintContent(QPainter& painter) const
+void CanvasWidget::paintPaper(QPainter& painter, const QRectF& paper) const
 {
-    Q_ASSERT(m_result.documentRevision == m_snapshot.revision);
-    if (m_result.documentRevision != m_snapshot.revision) {
+    const auto page = rectToWidget(paper);
+    if (!page.isValid())
         return;
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor(16, 24, 40, 10));
+    painter.drawRoundedRect(page.adjusted(-4, 2, 4, 10), 6, 6);
+    painter.setBrush(QColor(16, 24, 40, 14));
+    painter.drawRoundedRect(page.adjusted(-1, 0, 1, 2), 3, 3);
+    painter.setBrush(Qt::white);
+    painter.drawRoundedRect(page, 2, 2);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(QColor(0, 0, 0, 18), 1));
+    painter.drawRoundedRect(page, 2, 2);
+}
+
+void CanvasWidget::paintPaged(QPainter& painter, const QPaintEvent& event) const
+{
+    for (std::size_t index = 0; index < m_paged.pages.size(); ++index) {
+        const auto& page = m_paged.pages[index];
+        const auto offset = editor::ui::pageOffset(m_paged, index);
+        const auto paper = editor::ui::canvasPageRect(m_paged, index);
+        const auto shadow = rectToWidget(paper).adjusted(-4, 0, 4, 10);
+        auto bounds = shadow.united(rectToWidget(page.layoutBounds.translated(offset)));
+        bounds.adjust(-2, -2, 2, 2);
+        if (!event.region().intersects(bounds.toAlignedRect()))
+            continue;
+
+        paintPaper(painter, paper);
+        painter.save();
+        painter.translate(paperToWidget(offset));
+        painter.scale(m_zoom, m_zoom);
+        paintContent(painter, page.textFragments, page.images);
+        if (m_showBoxes)
+            paintLayoutBoxes(painter, page.containers, page.textFragments, page.images, page.layoutBounds);
+        paintOverflowMark(painter, page.pageRect, page.layoutBounds);
+        painter.restore();
     }
+}
 
-    const QRectF visibleInPaper = QRectF(widgetToPaper(QPointF(0, 0)),
-                                         widgetToPaper(QPointF(width(), height()))).normalized();
-
-    painter.setPen(QColor(0x1a, 0x1a, 0x1a));
-    for (const TextFragment& fragment : m_result.textFragments) {
+void CanvasWidget::paintContent(QPainter& painter, const std::vector<TextFragment>& fragments,
+                                const std::vector<ImageLayout>& images) const
+{
+    painter.setPen(theme::Ink);
+    for (const TextFragment& fragment : fragments) {
         if (fragment.layoutIndex < 0
             || static_cast<size_t>(fragment.layoutIndex) >= m_result.textLayouts.size()) {
             continue;
@@ -252,29 +339,28 @@ void CanvasWidget::paintContent(QPainter& painter) const
         if (!line.isValid()) {
             continue;
         }
-        if (!fragment.rect.isValid() || !fragment.rect.intersects(visibleInPaper)) {
+        if (!fragment.rect.isValid()) {
             continue;
         }
 
         painter.save();
         QRectF clip = fragment.rect;
-        const int lineStart = line.textStart();
-        const int lineLength = line.textLength();
-        const int from = qBound(0, fragment.sourceRange.start - lineStart, lineLength);
-        const int to = qBound(from, fragment.sourceRange.end - lineStart, lineLength);
+        const int from = line.textStart();
+        const int to = from + qMin(line.textLength(), fragment.sourceRange.end - fragment.sourceRange.start);
         if (to > from) {
-            const qreal glyphLeft = line.x() + line.cursorToX(from);
-            const qreal glyphRight = line.x() + line.cursorToX(to);
-            clip = clip.united(QRectF(QPointF(glyphLeft, fragment.rect.top()),
-                                      QSizeF(qMax(0.0, glyphRight - glyphLeft), fragment.rect.height())));
+            const qreal displacement = fragment.rect.left() - line.x();
+            const qreal glyphLeft = displacement + line.cursorToX(from);
+            const qreal glyphRight = displacement + line.cursorToX(to);
+            clip = clip.united(QRectF(glyphLeft, fragment.rect.top(),
+                                      qMax(0.0, glyphRight - glyphLeft), fragment.rect.height()));
         }
         painter.setClipRect(clip);
         line.draw(&painter, fragment.rect.topLeft() - layout->position() - line.position());
         painter.restore();
     }
 
-    for (const ImageLayout& imageLayout : m_result.images) {
-        if (!imageLayout.rect.isValid() || !imageLayout.rect.intersects(visibleInPaper)) {
+    for (const ImageLayout& imageLayout : images) {
+        if (!imageLayout.rect.isValid()) {
             continue;
         }
         const auto resource = m_snapshot.resources.constFind(imageLayout.resourceId);
@@ -291,104 +377,100 @@ void CanvasWidget::paintContent(QPainter& painter) const
 
 void CanvasWidget::paintSelectionAndCaret(QPainter& painter) const
 {
-    if (!m_interaction) {
+    const auto& state = m_editorState;
+    if (state.selection) {
+        for (const auto& rect : state.selection->rects)
+            painter.fillRect(rect, theme::Selection);
+    }
+    if (!hasFocus() || !m_containerSelection.empty())
         return;
+
+    const auto& preedit = state.preedit;
+    if (!preedit.text.isEmpty() && preedit.rect.isValid()) {
+        const auto font = preeditFont();
+        const QFontMetricsF metrics(font);
+        const QRectF box(preedit.rect.topLeft(), QSizeF(metrics.horizontalAdvance(preedit.text),
+                                                       qMax(preedit.rect.height(), metrics.height())));
+        painter.fillRect(box, theme::Preedit);
+        painter.setFont(font);
+        painter.setPen(m_editorStyle.color);
+        const qreal baseline = box.center().y() + (metrics.ascent() - metrics.descent()) / 2;
+        painter.drawText(QPointF(box.left(), baseline), preedit.text);
+        painter.drawLine(box.bottomLeft(), box.bottomRight());
     }
-
-    // 光标、选区、输入法的绘制
-    /*
-    const QVector<QRectF> selection = m_interaction->selectionRectangles();
-    if (!selection.isEmpty()) {
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(0x2f, 0x80, 0xed, 64));
-        for (const QRectF& rect : selection) {
-            painter.drawRect(rect);
-        }
+    const auto caret = caretOnPaper();
+    if (m_caretVisible && caret.isValid()) {
+        painter.setPen(QPen(theme::Ink, 1 / m_zoom));
+        painter.drawLine(caret.topLeft(), caret.bottomLeft());
     }
-
-    if (!m_interaction->hasFocus()) {
-        return;
-    }
-
-    const QRectF caret = m_interaction->caretRectangle();
-    if (!caret.isValid()) {
-        return;
-    }
-
-    const QString preedit = m_interaction->preedit();
-    const TextStyle style = m_interaction->currentStyle();
-    QFont font(style.fontFamily);
-    font.setPointSizeF(style.fontSizePt);
-    font.setBold(style.bold);
-    font.setItalic(style.italic);
-
-    if (preedit.isEmpty()) {
-        if (!m_caretVisible) {
-            return;
-        }
-        painter.setPen(QPen(QColor(0x1a, 0x1a, 0x1a), qMax(1.0 / m_zoom, 0.8)));
-        painter.drawLine(QPointF(caret.left(), caret.top()),
-                         QPointF(caret.left(), caret.bottom()));
-        return;
-    }
-
-    // 输入法预编辑内容
-    const QFontMetricsF metrics(font);
-    const qreal baseline = caret.top() + (caret.height() - metrics.height()) / 2.0 + metrics.ascent();
-    painter.setFont(font);
-    painter.setPen(QColor(0x1a, 0x1a, 0x1a));
-    painter.drawText(QPointF(caret.left(), baseline), preedit);
-    painter.drawLine(QPointF(caret.left(), baseline + 2.0),
-                     QPointF(caret.left() + metrics.horizontalAdvance(preedit), baseline + 2.0));
-
-    const qreal caretX = caret.left()
-        + metrics.horizontalAdvance(preedit.left(m_interaction->preeditCaret()));
-    painter.setPen(QPen(QColor(0x1a, 0x1a, 0x1a), qMax(1.0 / m_zoom, 0.8)));
-    painter.drawLine(QPointF(caretX, caret.top()), QPointF(caretX, caret.top() + caret.height()));
-    */
-    if (!hasFocus()) {
-        return;
-    }
-    painter.setPen(QPen(QColor(0x1a, 0x1a, 0x1a), 1.0));
-    painter.drawLine(QPointF(100, 100), QPointF(100, 120));
-    Q_UNUSED(painter);
 }
 
-void CanvasWidget::paintLayoutBoxes(QPainter& painter) const
+void CanvasWidget::paintContainerFeedback(QPainter& painter) const
+{
+    using editor::ui::ContainerOverlay;
+    ContainerOverlay::paintEmptyPlaceholder(painter, m_result, m_zoom);
+    if (!m_hoveredContainer.isEmpty() && !m_containerSelection.isSelected(m_hoveredContainer))
+        ContainerOverlay::paintHoverBorder(painter, m_hoveredContainer, m_result, m_zoom);
+    ContainerOverlay::paintSelection(painter, m_containerSelection, m_result, m_zoom, &m_snapshot);
+    if (!m_dragPlan)
+        return;
+    const auto& plan = *m_dragPlan;
+    painter.save();
+    const auto color = plan.isValid ? theme::Accent : theme::Warning;
+    painter.setPen(QPen(color, 1.4 / m_zoom, Qt::DashLine));
+    if (plan.targetRect.isValid())
+        painter.drawRect(plan.targetRect);
+    if (plan.isValid) {
+        if (plan.targetParentHighlightRect.isValid())
+            painter.drawRect(plan.targetParentHighlightRect);
+        if (plan.insertionIndicator)
+            painter.drawLine(*plan.insertionIndicator);
+        for (const auto& guide : plan.guidelines) {
+            painter.setPen(QPen(guide.color, 1 / m_zoom));
+            if (guide.orientation == editor::interaction::GuidelineOrientation::Horizontal)
+                painter.drawLine(QLineF(guide.start, guide.position, guide.end, guide.position));
+            else
+                painter.drawLine(QLineF(guide.position, guide.start, guide.position, guide.end));
+        }
+    }
+    painter.restore();
+}
+
+void CanvasWidget::paintLayoutBoxes(QPainter& painter, const std::vector<ContainerLayout>& containers,
+                                    const std::vector<TextFragment>& fragments,
+                                    const std::vector<ImageLayout>& images, const QRectF& bounds) const
 {
     painter.save();
     painter.setBrush(Qt::NoBrush);
 
-    painter.setPen(QPen(QColor(0x2f, 0x80, 0xed, 190), qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
-    for (const ContainerLayout& layout : m_result.containers) {
+    painter.setPen(QPen(theme::BoxContainer, qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
+    for (const ContainerLayout& layout : containers) {
         painter.drawRect(layout.rect);
     }
 
-    painter.setPen(QPen(QColor(0xf2, 0x99, 0x4a, 200), qMax(0.8 / m_zoom, 0.4), Qt::DotLine));
-    for (const TextFragment& fragment : m_result.textFragments) {
+    painter.setPen(QPen(theme::BoxFragment, qMax(0.8 / m_zoom, 0.4), Qt::DotLine));
+    for (const TextFragment& fragment : fragments) {
         painter.drawRect(fragment.rect);
     }
 
-    painter.setPen(QPen(QColor(0x27, 0xae, 0x60, 200), qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
-    for (const ImageLayout& imageLayout : m_result.images) {
+    painter.setPen(QPen(theme::BoxBounds, qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
+    for (const ImageLayout& imageLayout : images) {
         painter.drawRect(imageLayout.rect);
     }
 
-    painter.setPen(QPen(QColor(0x9b, 0x51, 0xe0, 220), qMax(1.0 / m_zoom, 0.6), Qt::DashDotLine));
-    painter.drawRect(m_result.layoutBounds);
+    painter.setPen(QPen(theme::BoxImage, qMax(1.0 / m_zoom, 0.6), Qt::DashDotLine));
+    painter.drawRect(bounds);
 
     painter.restore();
 }
 
-void CanvasWidget::paintOverflowMark(QPainter& painter) const
+void CanvasWidget::paintOverflowMark(QPainter& painter, const QRectF& page, const QRectF& bounds) const
 {
-    if (!m_result.layoutBounds.isValid() || !m_result.pageRect.isValid()) {
+    if (!bounds.isValid() || !page.isValid()) {
         return;
     }
 
     constexpr qreal kEpsilon = 0.5;
-    const QRectF& page = m_result.pageRect;
-    const QRectF& bounds = m_result.layoutBounds;
 
     const bool overflows = bounds.bottom() > page.bottom() + kEpsilon
         || bounds.right() > page.right() + kEpsilon
@@ -399,7 +481,7 @@ void CanvasWidget::paintOverflowMark(QPainter& painter) const
     }
 
     painter.save();
-    painter.setPen(QPen(QColor(0xe0, 0x4b, 0x3d, 220), qMax(1.2 / m_zoom, 0.7), Qt::DashLine));
+    painter.setPen(QPen(theme::Warning, qMax(1.2 / m_zoom, 0.7), Qt::DashLine));
     painter.setBrush(Qt::NoBrush);
     painter.drawRect(page);
     painter.restore();
@@ -407,10 +489,12 @@ void CanvasWidget::paintOverflowMark(QPainter& painter) const
 
 void CanvasWidget::mousePressEvent(QMouseEvent* event)
 {
-    setFocus(Qt::MouseFocusReason);
-    if (m_interaction && event->button() == Qt::LeftButton) {
-        // m_interaction->mousePress(widgetToPaper(event->position()), event->modifiers());
-        update();
+    if (event->button() == Qt::LeftButton) {
+        setFocus(Qt::MouseFocusReason);
+        if (m_input.press && m_input.press(widgetToPaper(event->position()), event->modifiers())) {
+            event->accept();
+            return;
+        }
     }
     QWidget::mousePressEvent(event);
 }
@@ -419,21 +503,34 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent* event)
 {
     const QPointF paperPoint = widgetToPaper(event->position());
     emit pointerMoved(paperPoint);
-
-    if (m_interaction && (event->buttons() & Qt::LeftButton)) {
-        // m_interaction->mouseMove(paperPoint);
-        update();
+    if (m_input.move && m_input.move(paperPoint, event->buttons(), event->modifiers())) {
+        event->accept();
+        return;
     }
     QWidget::mouseMoveEvent(event);
 }
 
 void CanvasWidget::mouseReleaseEvent(QMouseEvent* event)
 {
-    if (m_interaction) {
-        // m_interaction->mouseRelease();
-        update();
+    if (event->button() == Qt::LeftButton && m_input.release &&
+        m_input.release(widgetToPaper(event->position()), event->modifiers())) {
+        event->accept();
+        return;
     }
     QWidget::mouseReleaseEvent(event);
+}
+
+void CanvasWidget::contextMenuEvent(QContextMenuEvent* event)
+{
+    const auto paper = event->reason() == QContextMenuEvent::Keyboard && caretOnPaper().isValid()
+        ? caretOnPaper().center() : widgetToPaper(event->pos());
+    const auto global = event->reason() == QContextMenuEvent::Keyboard
+        ? mapToGlobal(paperToWidget(paper).toPoint()) : event->globalPos();
+    if (m_input.contextMenu && m_input.contextMenu(paper, global)) {
+        event->accept();
+        return;
+    }
+    QWidget::contextMenuEvent(event);
 }
 
 void CanvasWidget::wheelEvent(QWheelEvent* event)
@@ -454,254 +551,88 @@ void CanvasWidget::wheelEvent(QWheelEvent* event)
 
 void CanvasWidget::keyPressEvent(QKeyEvent* event)
 {
-    if(event->text().length()>0){
-        qDebug()<<"按下键盘"<<event->text();
+    // 直接送到画布的按键和菜单使用同一个动作。
+    const QKeySequence shortcut(event->keyCombination());
+    for (auto* action : actions()) {
+        if (action->isEnabled() && action->shortcuts().contains(shortcut)) {
+            action->trigger();
+            event->accept();
+            return;
+        }
     }
-
+    if (m_input.key && m_input.key({event->key(), event->modifiers(), event->text()})) {
+        event->accept();
+        return;
+    }
     QWidget::keyPressEvent(event);
 }
 
 void CanvasWidget::focusInEvent(QFocusEvent* event)
 {
-    if (m_interaction) {
-        // m_interaction->setFocus(true);
-    }
-    m_caretVisible = true;
-    // updateBlinkTimer();
-    update();
     QWidget::focusInEvent(event);
+    setCaretBlinking(caretOnPaper().isValid() && m_editorState.preedit.text.isEmpty());
+    refreshInputMethod();
+    update();
 }
 
 void CanvasWidget::focusOutEvent(QFocusEvent* event)
 {
-    if (m_interaction) {
-        // m_interaction->setFocus(false);
-        // m_interaction->clearPreedit();
-    }
-    m_blinkTimer.stop();
-    update();
     QWidget::focusOutEvent(event);
+    setCaretBlinking(false);
+    if (m_input.focusLost)
+        m_input.focusLost();
+    update();
 }
 
 void CanvasWidget::inputMethodEvent(QInputMethodEvent* event)
 {
-    if (!m_interaction) {
-        QWidget::inputMethodEvent(event);
+    editor::interaction::ImeInput input;
+    input.preedit = event->preeditString();
+    input.commit = event->commitString();
+    input.replacementStart = event->replacementStart();
+    input.replacementLength = event->replacementLength();
+    for (const auto& attribute : event->attributes()) {
+        if (attribute.type == QInputMethodEvent::Cursor) {
+            input.preeditCursor = attribute.start;
+            break;
+        }
+    }
+    if (m_input.ime && m_input.ime(input)) {
+        event->accept();
         return;
     }
-    // 暂时交给父类，等接入后取消注释
     QWidget::inputMethodEvent(event);
 }
 
 QVariant CanvasWidget::inputMethodQuery(Qt::InputMethodQuery query) const
 {
-    // 暂时返回父类默认值
-    return QWidget::inputMethodQuery(query);
-}
-
-void CanvasWidget::updateBlinkTimer()
-{
-    if (m_interaction /* && m_interaction->hasFocus() */) {
-        m_caretVisible = true;
-        m_blinkTimer.start();
-    } else {
-        m_blinkTimer.stop();
+    namespace interaction = editor::interaction;
+    const auto& caret = m_editorState.caret;
+    const auto* text = m_containerSelection.empty()
+        ? interaction::findTextContent(m_snapshot, caret.containerId) : nullptr;
+    const int anchor = m_editorState.selectionAnchor.value_or(caret.offset);
+    switch (query) {
+    case Qt::ImEnabled:
+        return text != nullptr;
+    case Qt::ImCursorRectangle:
+        return caretRectInWidget();
+    case Qt::ImAnchorRectangle: {
+        const auto& selection = m_editorState.selection;
+        if (!selection || selection->rects.empty())
+            return caretRectInWidget();
+        const auto& anchorRect = anchor == selection->range.start ? selection->rects.front() : selection->rects.back();
+        return rectToWidget(interaction::caretRect(m_result, caret.containerId, anchor, anchorRect.center().y()));
     }
-}
-
-QRectF CanvasWidget::firstPageRectInPaper() const
-{
-    if (!m_paged.pages.empty() && m_paged.pages.front().pageRect.isValid()) {
-        return m_paged.pages.front().pageRect;
-    }
-    return QRectF(0, 0, kFallbackPaperWidth, kFallbackPaperHeight);
-}
-
-qreal CanvasWidget::pageStrideInPaper() const
-{
-    // 所有页共用同一纸张尺寸：以首页高度为一页步长，加页间距纵向堆叠。
-    const qreal height = firstPageRectInPaper().height();
-    return height + kPageGapInPaper;
-}
-
-QRectF CanvasWidget::pagedAreaInPaper() const
-{
-    const QRectF first = firstPageRectInPaper();
-    const int count = static_cast<int>(m_paged.pages.size());
-
-    qreal left = first.left();
-    qreal right = first.right();
-    for (const editor::layout::v02::LayoutPage& page : m_paged.pages) {
-        if (page.layoutBounds.isValid()) {
-            left = qMin(left, page.layoutBounds.left());
-            right = qMax(right, page.layoutBounds.right());
-        }
-    }
-
-    const qreal top = first.top();
-    const qreal bottom = first.top() + pageStrideInPaper() * (count - 1) + first.height();
-
-    QRectF area(left, top, right - left, bottom - top);
-    if (!area.isValid()) {
-        area = first;
-    }
-    return area;
-}
-
-void CanvasWidget::paintPaged(QPainter& painter) const
-{
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setRenderHint(QPainter::TextAntialiasing, true);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-
-    painter.fillRect(rect(), QColor(0xd9, 0xdc, 0xe0));
-
-    const QRectF first = firstPageRectInPaper();
-    const QRectF visibleInPaper = QRectF(widgetToPaper(QPointF(0, 0)),
-                                         widgetToPaper(QPointF(width(), height()))).normalized();
-
-    for (size_t index = 0; index < m_paged.pages.size(); ++index) {
-        const qreal offsetY = first.top() + pageStrideInPaper() * static_cast<qreal>(index);
-
-        const QRectF pageWidget(paperToWidget(QPointF(first.left(), offsetY)),
-                                QSizeF(first.width() * m_zoom, first.height() * m_zoom));
-        // 整页完全在视口外时跳过绘制，但滚动条范围已按总高度算好，滚动能到位。
-        if (!pageWidget.intersects(rect())) {
-            continue;
-        }
-
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(0, 0, 0, 38));
-        painter.drawRoundedRect(pageWidget.translated(4, 5), 2, 2);
-        painter.setBrush(Qt::white);
-        painter.drawRoundedRect(pageWidget, 2, 2);
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(0xbf, 0xc5, 0xcb), 1));
-        painter.drawRoundedRect(pageWidget, 2, 2);
-
-        painter.save();
-        painter.translate(m_origin.x(), m_origin.y() + offsetY * m_zoom);
-        painter.scale(m_zoom, m_zoom);
-        paintPagedPage(painter, m_paged.pages[index], visibleInPaper.translated(0, -offsetY));
-        if (m_showBoxes) {
-            paintPagedLayoutBoxes(painter, m_paged.pages[index]);
-        }
-        // 与单页路径一致：溢出标记始终参与，不受"显示排版框"开关影响。
-        paintPagedOverflowMark(painter, m_paged.pages[index]);
-        painter.restore();
-    }
-}
-
-// 多页路径的排版框：矩形都是该页纸张内的局部坐标，调用方已把坐标系平移缩放到这一页。
-void CanvasWidget::paintPagedLayoutBoxes(QPainter& painter,
-                                         const editor::layout::v02::LayoutPage& page) const
-{
-    painter.save();
-    painter.setBrush(Qt::NoBrush);
-
-    painter.setPen(QPen(QColor(0x2f, 0x80, 0xed, 190), qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
-    for (const ContainerLayout& layout : page.containers) {
-        painter.drawRect(layout.rect);
-    }
-
-    painter.setPen(QPen(QColor(0xf2, 0x99, 0x4a, 200), qMax(0.8 / m_zoom, 0.4), Qt::DotLine));
-    for (const TextFragment& fragment : page.textFragments) {
-        painter.drawRect(fragment.rect);
-    }
-
-    painter.setPen(QPen(QColor(0x27, 0xae, 0x60, 200), qMax(0.9 / m_zoom, 0.5), Qt::DashLine));
-    for (const ImageLayout& imageLayout : page.images) {
-        painter.drawRect(imageLayout.rect);
-    }
-
-    painter.setPen(QPen(QColor(0x9b, 0x51, 0xe0, 220), qMax(1.0 / m_zoom, 0.6), Qt::DashDotLine));
-    painter.drawRect(page.layoutBounds);
-
-    painter.restore();
-}
-
-// 多页路径的溢出标记：某页内容的包围盒顶破该页纸张就描红框。
-// 排版模块把超宽、超高的行留在原页（而不是裁掉），这类页正是要靠这个红框暴露出来。
-void CanvasWidget::paintPagedOverflowMark(QPainter& painter,
-                                          const editor::layout::v02::LayoutPage& page) const
-{
-    if (!page.layoutBounds.isValid() || !page.pageRect.isValid()) {
-        return;
-    }
-
-    constexpr qreal kEpsilon = 0.5;
-    const QRectF& paper = page.pageRect;
-    const QRectF& bounds = page.layoutBounds;
-
-    const bool overflows = bounds.bottom() > paper.bottom() + kEpsilon
-        || bounds.right() > paper.right() + kEpsilon
-        || bounds.left() < paper.left() - kEpsilon
-        || bounds.top() < paper.top() - kEpsilon;
-    if (!overflows) {
-        return;
-    }
-
-    painter.save();
-    painter.setPen(QPen(QColor(0xe0, 0x4b, 0x3d, 220), qMax(1.2 / m_zoom, 0.7), Qt::DashLine));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawRect(paper);
-    painter.restore();
-}
-
-void CanvasWidget::paintPagedPage(QPainter& painter, const editor::layout::v02::LayoutPage& page,
-                                  const QRectF& visibleInPage) const
-{
-    painter.setPen(QColor(0x1a, 0x1a, 0x1a));
-    for (const TextFragment& fragment : page.textFragments) {
-        if (fragment.layoutIndex < 0
-            || static_cast<size_t>(fragment.layoutIndex) >= m_paged.textLayouts.size()) {
-            continue;
-        }
-        const QTextLayout* layout = m_paged.textLayouts[static_cast<size_t>(fragment.layoutIndex)].get();
-        if (!layout) {
-            continue;
-        }
-        if (fragment.lineIndex < 0 || fragment.lineIndex >= layout->lineCount()) {
-            continue;
-        }
-        const QTextLine line = layout->lineAt(fragment.lineIndex);
-        if (!line.isValid()) {
-            continue;
-        }
-        if (!fragment.rect.isValid() || !fragment.rect.intersects(visibleInPage)) {
-            continue;
-        }
-
-        painter.save();
-        QRectF clip = fragment.rect;
-        const int lineStart = line.textStart();
-        const int lineLength = line.textLength();
-        const int from = qBound(0, fragment.sourceRange.start - lineStart, lineLength);
-        const int to = qBound(from, fragment.sourceRange.end - lineStart, lineLength);
-        if (to > from) {
-            const qreal glyphLeft = line.x() + line.cursorToX(from);
-            const qreal glyphRight = line.x() + line.cursorToX(to);
-            clip = clip.united(QRectF(QPointF(glyphLeft, fragment.rect.top()),
-                                      QSizeF(qMax(0.0, glyphRight - glyphLeft), fragment.rect.height())));
-        }
-        painter.setClipRect(clip);
-        line.draw(&painter, fragment.rect.topLeft() - layout->position() - line.position());
-        painter.restore();
-    }
-
-    for (const ImageLayout& imageLayout : page.images) {
-        if (!imageLayout.rect.isValid() || !imageLayout.rect.intersects(visibleInPage)) {
-            continue;
-        }
-        const auto resource = m_snapshot.resources.constFind(imageLayout.resourceId);
-        if (resource == m_snapshot.resources.constEnd() || resource->isNull()) {
-            continue;
-        }
-        const QRectF source = imageLayout.sourceRect.intersected(
-            QRectF(0.0, 0.0, resource->width(), resource->height()));
-        if (source.isEmpty()) {
-            continue;
-        }
-        painter.drawImage(imageLayout.rect, *resource, source);
+    case Qt::ImSurroundingText:
+        return text ? text->text : QString{};
+    case Qt::ImCursorPosition:
+    case Qt::ImAbsolutePosition:
+        return caret.offset;
+    case Qt::ImAnchorPosition:
+        return anchor;
+    case Qt::ImCurrentSelection:
+        return interaction::selectedText(m_editorState, m_snapshot);
+    default:
+        return QWidget::inputMethodQuery(query);
     }
 }
