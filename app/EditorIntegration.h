@@ -2,6 +2,10 @@
 
 #include "EditorSession.h"
 
+#include <QPointF>
+
+#include <optional>
+
 class CanvasWidget;
 class MainWindow;
 class QAction;
@@ -29,6 +33,7 @@ private:
     void setCharStyle(const data::TextStyleOverride& style);
     void setParagraphRole(int level);
     void setZoom(qreal zoom);
+    void restoreZoomAnchor();
     void insertImage(data::PlacementMode placement);
     void exportWord();
 
@@ -45,6 +50,10 @@ private:
     QAction* underline_ = nullptr;
     QLabel* caret_ = nullptr;
     QLabel* zoom_ = nullptr;
+    // 延迟恢复滚动锚点用：只保留最新一次的锚点，回调也只挂一次，
+    // 避免连续缩放时旧的延迟回调把视角拉回中途位置。
+    std::optional<QPointF> pendingZoomAnchor_;
+    bool zoomRestorePending_ = false;
 };
 
 } // namespace editor::app
