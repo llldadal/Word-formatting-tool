@@ -117,12 +117,12 @@ std::optional<data::TextRange> selectionRangeOf(const InteractionState& state,
 
 CaretState makeCaret(const data::LayoutResult& layout,
                      const data::ContainerId& id,
-                     int offset)
+                     int offset, std::optional<qreal> visualY = std::nullopt)
 {
     CaretState caret;
     caret.containerId = id;
     caret.offset = qMax(0, offset);
-    caret.rect = caretRect(layout, id, caret.offset);
+    caret.rect = caretRect(layout, id, caret.offset, visualY);
     return caret;
 }
 
@@ -149,7 +149,7 @@ EditAction textAction(EditActionKind kind, const QString& text)
 
 data::TextRange lineRangeAt(const data::LayoutResult& layout,
                             const data::ContainerId& id,
-                            int offset)
+                            int offset, qreal visualY)
 {
     const data::TextFragment* containing = nullptr;
     const data::TextFragment* nearest = nullptr;
@@ -158,7 +158,8 @@ data::TextRange lineRangeAt(const data::LayoutResult& layout,
     for (const auto& f : layout.textFragments) {
         if (f.containerId != id)
             continue;
-        if (!containing && offset >= f.sourceRange.start && offset <= f.sourceRange.end)
+        if (offset >= f.sourceRange.start && offset <= f.sourceRange.end &&
+            (!containing || qAbs(f.rect.center().y() - visualY) < qAbs(containing->rect.center().y() - visualY)))
             containing = &f;
         const int distance = qMin(qAbs(offset - f.sourceRange.start),
                                   qAbs(offset - f.sourceRange.end));
@@ -372,46 +373,53 @@ InteractionOutput selectAllText(const InteractionState& state,
     return out;
 }
 
-int movedOffset(const EditAction& action,
-                const data::DocumentSnapshot& doc,
-                const data::LayoutResult& layout,
-                const data::ContainerId& id,
-                int from,
-                qreal desiredX)
+Hit moveTarget(const EditAction& action,
+               const data::DocumentSnapshot& doc,
+               const data::LayoutResult& layout,
+               const data::ContainerId& id,
+               int from, const QRectF& origin, qreal desiredX)
 {
     const int len = textLength(doc, id);
     const int at = qBound(0, from, len);
+    const auto visualY = origin.center().y();
 
     switch (action.kind) {
     case EditActionKind::MoveLeft:
-        return action.wholeDocument ? 0 : prevBoundary(doc, id, at);
+        return {id, action.wholeDocument ? 0 : prevBoundary(doc, id, at)};
     case EditActionKind::MoveRight:
-        return action.wholeDocument ? len : nextBoundary(doc, id, at);
+        return {id, action.wholeDocument ? len : nextBoundary(doc, id, at)};
     case EditActionKind::MoveHome:
-        return action.wholeDocument ? 0 : lineRangeAt(layout, id, at).start;
+        return action.wholeDocument ? Hit{id, 0} : Hit{id, lineRangeAt(layout, id, at, visualY).start, visualY};
     case EditActionKind::MoveEnd:
-        return action.wholeDocument ? len : lineRangeAt(layout, id, at).end;
+        return action.wholeDocument ? Hit{id, len} : Hit{id, lineRangeAt(layout, id, at, visualY).end, visualY};
     case EditActionKind::MoveUp:
     case EditActionKind::MoveDown: {
-        QRectF rect = caretRect(layout, id, at);
-        if (rect.isEmpty()) {
-            for (const auto& f : layout.textFragments) {
-                if (f.containerId == id) {
-                    rect = f.rect;
-                    break;
-                }
+        const auto direction = action.kind == EditActionKind::MoveDown ? 1 : -1;
+        const data::TextFragment* nearest = nullptr;
+        qreal nearestRow = std::numeric_limits<qreal>::max();
+        qreal nearestColumn = std::numeric_limits<qreal>::max();
+        for (const auto& fragment : layout.textFragments) {
+            if (fragment.containerId != id)
+                continue;
+            const qreal row = (fragment.rect.top() - origin.top()) * direction;
+            if (row <= 0.5 || row > nearestRow + 0.5)
+                continue;
+            const qreal column = qAbs(desiredX - qBound(fragment.rect.left(), desiredX, fragment.rect.right()));
+            if (row < nearestRow - 0.5 || column < nearestColumn) {
+                nearest = &fragment;
+                nearestRow = row;
+                nearestColumn = column;
             }
         }
-        const qreal step = rect.height() > 1.0 ? rect.height() : 26.0;
-        const qreal dy = action.kind == EditActionKind::MoveDown ? step : -step;
-        // 用记住的期望列当目标 x，而不是当前光标的 x；否则连续上下移动时
-        // 每行字宽不同，光标会一行一行往左漂。
-        const QPointF target(desiredX, rect.center().y() + dy);
-        const Hit hit = clampFocus(layout, Hit{id, at}, target);
-        return qBound(0, hit.offset, len);
+        if (nearest) {
+            const auto& rect = nearest->rect;
+            const QPointF point(qBound(rect.left(), desiredX, rect.right()), rect.center().y());
+            return clampFocus(layout, Hit{id, at}, point);
+        }
+        return {id, at, visualY};
     }
     default:
-        return at;
+        return {id, at};
     }
 }
 
@@ -439,14 +447,13 @@ InteractionOutput moveCaret(const InteractionState& state,
 
     const bool vertical = action.kind == EditActionKind::MoveUp
                        || action.kind == EditActionKind::MoveDown;
-    qreal targetX = state.caret.rect.center().x();
-    if (vertical) {
-        // 第一次按上下键时记下当前列；连续按上下键时一直沿用这一列。
-        targetX = state.desiredCaretX.value_or(caretRect(layout, id, from).center().x());
-    }
-
-    const int to = movedOffset(action, doc, layout, id, from, targetX);
-    out.state.caret = makeCaret(layout, id, to);
+    const auto preferredY = from == state.caret.offset && state.caret.rect.isValid()
+        ? std::optional<qreal>(state.caret.rect.center().y()) : std::nullopt;
+    const auto origin = caretRect(layout, id, from, preferredY);
+    const qreal targetX = vertical ? state.desiredCaretX.value_or(origin.center().x()) : origin.center().x();
+    const auto target = moveTarget(action, doc, layout, id, from, origin, targetX);
+    const int to = target.offset;
+    out.state.caret = makeCaret(layout, id, to, target.visualY);
     out.state.caret.containerId = id;
 
     if (action.extendSelection) {
@@ -650,13 +657,15 @@ InteractionState refreshStateGeometry(const InteractionState& state,
                                       const data::LayoutResult& layout)
 {
     InteractionState out = state;
-    out.caret.rect = caretRect(layout, out.caret.containerId, out.caret.offset);
+    const auto visualY = state.caret.rect.isValid()
+        ? std::optional<qreal>(state.caret.rect.center().y()) : std::nullopt;
+    out.caret.rect = caretRect(layout, out.caret.containerId, out.caret.offset, visualY);
     if (out.selection) {
         out.selection = makeSelection(layout, out.selection->containerId,
                                       out.selection->range);
     }
     if (!out.preedit.text.isEmpty()) {
-        out.preedit.rect = caretRect(layout, out.caret.containerId, out.caret.offset);
+        out.preedit.rect = out.caret.rect;
     } else {
         out.preedit.rect = QRectF();
     }
@@ -895,8 +904,7 @@ InteractionOutput applyIme(const InteractionState& state,
         PreeditState next;
         next.text = preedit;
         next.cursorInPreedit = imeCursorPosition(ime, previousPreedit, preedit);
-        next.rect = caretRect(layout, out.state.caret.containerId,
-                              out.state.caret.offset);
+        next.rect = out.state.caret.rect;
         out.state.preedit = next;
     } else {
         out.state.preedit = PreeditState{};

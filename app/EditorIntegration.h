@@ -2,22 +2,12 @@
 
 #include "EditorSession.h"
 
-#include <QPointF>
-
-#include <optional>
-
 class CanvasWidget;
 class MainWindow;
-class QAction;
-class QComboBox;
-class QDoubleSpinBox;
-class QFontComboBox;
-class QLabel;
+class QMenu;
 class QScrollArea;
 
 namespace editor::app {
-
-class EditorInput;
 
 class EditorIntegration : public QObject {
 public:
@@ -28,32 +18,46 @@ public:
 
 private:
     void bindActions();
+    void bindCanvas();
     void refresh(bool layoutChanged);
     void refreshToolbar();
+    void refreshContainerFeedback();
     void setCharStyle(const data::TextStyleOverride& style);
     void setParagraphRole(int level);
-    void setZoom(qreal zoom);
-    void restoreZoomAnchor();
+    void runAction(interaction::EditActionKind kind);
+    void copyOrCut(bool cut);
     void insertImage(data::PlacementMode placement);
     void exportWord();
 
+    bool pointerPress(QPointF paperPoint, Qt::KeyboardModifiers modifiers);
+    bool pointerMove(QPointF paperPoint, Qt::MouseButtons buttons, Qt::KeyboardModifiers modifiers);
+    bool pointerRelease(QPointF paperPoint, Qt::KeyboardModifiers modifiers);
+    bool key(const interaction::KeyInput& input);
+    bool showContextMenu(QPointF paperPoint, QPoint globalPosition);
+    void cancelGesture();
+
+    struct ContainerDrag {
+        interaction::ContainerHitResult hit;
+        QPointF start;
+        QRectF rect;
+        QRectF parentContent;
+        data::ContainerType type;
+        data::ContainerGeometry geometry;
+        QSizeF imageSize;
+        data::PlacementMode placement;
+        std::size_t page;
+        quint64 revision;
+        bool moved = false;
+    };
+
     MainWindow& window_;
     EditorSession session_;
-    CanvasWidget* canvas_ = nullptr;
-    QScrollArea* scroll_ = nullptr;
-    EditorInput* input_ = nullptr;
-    QFontComboBox* font_ = nullptr;
-    QDoubleSpinBox* size_ = nullptr;
-    QComboBox* paragraph_ = nullptr;
-    QAction* bold_ = nullptr;
-    QAction* italic_ = nullptr;
-    QAction* underline_ = nullptr;
-    QLabel* caret_ = nullptr;
-    QLabel* zoom_ = nullptr;
-    // 延迟恢复滚动锚点用：只保留最新一次的锚点，回调也只挂一次，
-    // 避免连续缩放时旧的延迟回调把视角拉回中途位置。
-    std::optional<QPointF> pendingZoomAnchor_;
-    bool zoomRestorePending_ = false;
+    CanvasWidget* canvas_;
+    QScrollArea* scroll_;
+    std::optional<ContainerDrag> drag_;
+    std::optional<interaction::DragDropPlan> dragPlan_;
+    data::ContainerId hovered_;
+    std::unique_ptr<QMenu> contextMenu_;
 };
 
 } // namespace editor::app

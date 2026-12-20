@@ -93,7 +93,7 @@ Hit clampFocus(const data::LayoutResult& layout, const Hit& anchor, QPointF pape
         const int edge = paperFocus.y() < box.center().y() ? legal.start : legal.end;
         return { anchor.containerId, edge };
     }
-    return { anchor.containerId, qBound(legal.start, hit.offset, legal.end) };
+    return { anchor.containerId, qBound(legal.start, hit.offset, legal.end), hit.visualY };
 }
 
 data::TextRange selectAllRange(const data::DocumentSnapshot& doc,
@@ -143,19 +143,28 @@ SelectionState makeSelection(const data::LayoutResult& layout,
 }
 
 QRectF caretRect(const data::LayoutResult& layout,
-                 const data::ContainerId& id, int offset)
+                 const data::ContainerId& id, int offset, std::optional<qreal> visualY)
 {
     const data::TextRange legal = containerRange(layout, id);
     const int at = qBound(legal.start, offset, legal.end);
 
     const data::TextFragment* best = nullptr;
+    qreal closest = std::numeric_limits<qreal>::max();
     for (const auto& f : layout.textFragments) {
         if (f.containerId != id)
             continue;
         if (at >= f.sourceRange.start && at <= f.sourceRange.end) {
-            best = &f;
-            if (at < f.sourceRange.end)
-                break;
+            if (!visualY) {
+                best = &f;
+                if (at < f.sourceRange.end)
+                    break;
+            } else {
+                const auto distance = qAbs(f.rect.center().y() - *visualY);
+                if (distance < closest || (distance == closest && at < f.sourceRange.end)) {
+                    best = &f;
+                    closest = distance;
+                }
+            }
         }
     }
     if (!best)

@@ -1,67 +1,88 @@
 #pragma once
 
-#include "LayoutResult.h"
 #include "DocumentSnapshot.h"
+#include "LayoutResult.h"
+#include "PagedLayout.h"
+
 #include <QMainWindow>
+#include <array>
+#include <optional>
 
 namespace Ui {
 class MainWindow;
 }
 
+class QAction;
 class CanvasWidget;
-class QActionGroup;
-class QEvent;
-class QLabel;
-class QFontComboBox;
-class QDoubleSpinBox;
 class QComboBox;
+class QDoubleSpinBox;
+class QFontComboBox;
+class QLabel;
+class QScrollArea;
+class QSlider;
 
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
 
 public:
+    struct EditorActions {
+        QAction* newDocument = nullptr;
+        QAction* exportWord = nullptr;
+        QAction* selectAll = nullptr;
+        QAction* cut = nullptr;
+        QAction* copy = nullptr;
+        QAction* paste = nullptr;
+        QAction* bold = nullptr;
+        QAction* italic = nullptr;
+        QAction* underline = nullptr;
+        QAction* color = nullptr;
+        QAction* insertImage = nullptr;
+        QAction* insertFloatingImage = nullptr;
+        QAction* undo = nullptr;
+        QAction* redo = nullptr;
+        std::array<QAction*, 4> alignment{};
+    };
+
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
 
-    // 排版结果与文档快照必须成对、同版本更新，否则画布会因版本检查拒绝绘制正文。
+    CanvasWidget* canvas() const;
+    QScrollArea* scrollArea() const;
+    QFontComboBox* fontSelector() const { return m_fontCombo; }
+    QDoubleSpinBox* sizeSelector() const { return m_sizeSpin; }
+    QComboBox* paragraphSelector() const { return m_styleCombo; }
+    const EditorActions& editorActions() const { return m_actions; }
+
+    // 画布每次收到同一版本的快照和排版结果。
     void updateLayoutData(const editor::data::DocumentSnapshot& snapshot,
-                          const editor::data::LayoutResult& result);
+                          const editor::data::LayoutResult& result,
+                          const editor::layout::v02::PagedLayoutResult* pages = nullptr);
+    void showCaretOffset(std::optional<int> offset);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
-private slots:
-    void newDocument();
-    void exportWord();
-    void onPointerMoved(const QPointF& paperPoint);
-    void applyFontFamily(const QFont& font);
-    void applyBold(bool checked);
-    void applyItalic(bool checked);
-    void applyUnderline(bool checked);
-    void applyAlignment();
-    void applyParagraphStyle(int index);
-    void onZoomWheel(int angleDeltaY, const QPointF& globalPos);
-
 private:
+    void buildActions();
+    void buildTitleCorner();
     void buildToolBar();
-    void setZoom(qreal zoom);
-    void updateStatus();
-    void showResult(const QString& text);
+    void buildStatusBar();
+    void setZoom(qreal zoom, std::optional<QPointF> viewportAnchor = std::nullopt);
+    void showZoom(qreal zoom);
+    void showPageNumber();
+    void updateLayoutStatus(const editor::data::LayoutResult& result);
 
     Ui::MainWindow* ui = nullptr;
-
-    editor::data::DocumentSnapshot m_snapshot;
-    editor::data::LayoutResult m_layoutResult;
-
+    EditorActions m_actions;
     QFontComboBox* m_fontCombo = nullptr;
     QDoubleSpinBox* m_sizeSpin = nullptr;
     QComboBox* m_styleCombo = nullptr;
-    QActionGroup* m_alignGroup = nullptr;
 
     QLabel* m_pointerLabel = nullptr;
+    QLabel* m_pageLabel = nullptr;
     QLabel* m_caretLabel = nullptr;
     QLabel* m_overflowLabel = nullptr;
     QLabel* m_zoomLabel = nullptr;
-    QLabel* m_resultLabel = nullptr;
+    QSlider* m_zoomSlider = nullptr;
 };

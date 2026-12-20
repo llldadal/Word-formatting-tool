@@ -40,6 +40,7 @@ SelectionState makeSelection(const data::LayoutResult& layout,
 
 // 光标矩形。返回宽度 1 逻辑像素的竖条，UI 可直接绘制或换算成窗口坐标。
 QRectF caretRect(const data::LayoutResult& layout,
-                 const data::ContainerId& id, int offset);
+                 const data::ContainerId& id, int offset,
+                 std::optional<qreal> visualY = std::nullopt);
 
 } // 命名空间 editor::interaction 结束
