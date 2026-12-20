@@ -290,11 +290,15 @@ data::TextStyle EditorSession::currentStyle() const
     const auto* text = interaction::findTextContent(snapshot_, state_.caret.containerId);
     if (!text)
         return {};
-    const int offset = state_.selection ? state_.selection->range.start : state_.caret.offset;
+    const bool hasSelection = state_.selection && state_.selection->range.start < state_.selection->range.end;
+    const int offset = hasSelection ? state_.selection->range.start : state_.caret.offset;
     auto style = text->defaultStyle;
-    if (const auto* paragraph = paragraphAt(*text, offset))
+    const auto* paragraph = paragraphAt(*text, offset);
+    if (paragraph)
         style = layout::resolveParagraphStyle(style, *paragraph);
-    const int character = offset == text->text.size() ? offset - 1 : offset;
+    const int character = (!hasSelection && paragraph && offset == paragraph->range.end && offset > paragraph->range.start)
+        ? paragraph->range.end - 1
+        : (offset == text->text.size() ? offset - 1 : offset);
     const auto span = std::lower_bound(text->formatSpans.begin(), text->formatSpans.end(), character,
         [](const data::TextFormatSpan& entry, int position) { return entry.range.end <= position; });
     if (span != text->formatSpans.end() && span->range.start <= character)
@@ -339,11 +343,12 @@ interaction::ParagraphSelectionSummary EditorSession::currentParagraphSummary() 
 
 bool EditorSession::setParagraphAlignment(data::ParagraphAlignment alignment)
 {
-    const auto& id = state_.caret.containerId;
+    const bool hasSelection = state_.selection && state_.selection->range.start < state_.selection->range.end;
+    const auto& id = hasSelection ? state_.selection->containerId : state_.caret.containerId;
     const auto* content = interaction::findTextContent(snapshot_, id);
     if (!content)
         return false;
-    const auto focus = state_.selection ? state_.selection->range
+    const auto focus = hasSelection ? state_.selection->range
         : data::TextRange{state_.caret.offset, state_.caret.offset};
     interaction::InteractionOutput output;
     output.state = state_;
@@ -518,6 +523,10 @@ bool EditorSession::previewDrag(const data::ContainerId& id, const interaction::
     }
     const auto before = document_.queryNode(id);
     const auto after = document->queryNode(id);
+    if (!before || !after) {
+        cancelDrag();
+        return false;
+    }
     const bool sameParent = before->parentId == after->parentId;
     const bool samePosition = sameParent && before->parentId &&
         document_.queryNode(*before->parentId)->childIds == document->queryNode(*after->parentId)->childIds;
@@ -781,11 +790,9 @@ void EditorSession::select(const interaction::Hit& anchor, const interaction::Hi
 
     const int start = interaction::alignToGrapheme(content->text, anchor.offset);
     const int end = interaction::alignToGrapheme(content->text, focus.offset);
-    //里面直接默认构造了，所以出问题
     auto state = interaction::makeInitialState(snapshot_, layout_, focus.containerId, end);
     if (focus.visualY)
         state.caret.rect = interaction::caretRect(layout_, focus.containerId, end, focus.visualY);
-    //这里直接赋值回原来的就好，目前最小的改动就是这样，之后建议增加interaction::makeInitialState(snapshot_, layout_, containerId, offset, &state_);
     state.pendingCharStyle = state_.pendingCharStyle;
     if (start != end) {
         state.selection = interaction::makeSelection(layout_, {anchor.containerId, start},
@@ -834,6 +841,8 @@ bool EditorSession::endSelection()
 
 bool EditorSession::key(const interaction::KeyInput& key, const QString& clipboardText)
 {
+    if (state_.caret.containerId.isEmpty() && (!state_.selection || state_.selection->containerId.isEmpty()))
+        return false;
     if (key.mods == Qt::NoModifier) {
         std::optional<interaction::InteractionState> next;
         switch (key.key) {
@@ -861,11 +870,15 @@ bool EditorSession::key(const interaction::KeyInput& key, const QString& clipboa
 
 bool EditorSession::ime(const interaction::ImeInput& ime)
 {
+    if (state_.caret.containerId.isEmpty() && (!state_.selection || state_.selection->containerId.isEmpty()))
+        return false;
     return accept(interaction::applyIme(state_, ime, snapshot_, layout_));
 }
 
 bool EditorSession::action(const interaction::EditAction& action)
 {
+    if (state_.caret.containerId.isEmpty() && (!state_.selection || state_.selection->containerId.isEmpty()))
+        return false;
     return accept(interaction::applyAction(state_, action, snapshot_, layout_));
 }
 

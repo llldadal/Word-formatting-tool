@@ -8,6 +8,7 @@
 #include "TextBoundary.h"
 #include "ContainerDragEngine.h"
 #include "ContainerHitTest.h"
+#include "CrossContainerCursor.h"
 #include "RichClipboard.h"
 #include "TestFixtures.h"
 
@@ -1653,6 +1654,122 @@ static void testAlignmentCaretNavigation()
           QStringLiteral("居中段落按上键应保留期望列"));
 }
 
+static void testCrossContainerSoftWrapNavigation()
+{
+    out << "\n=== 软换行边界处的跨容器上下键导航 ===\n";
+
+    QFont font;
+    font.setPointSize(12);
+
+    const auto layoutWrapped = [&](const QString& text, qreal x, qreal startY, qreal width,
+                                   const QString& id, ed::LayoutResult& result) {
+        auto tl = std::make_shared<QTextLayout>(text, font);
+        QTextOption opt;
+        opt.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        tl->setTextOption(opt);
+        tl->beginLayout();
+        qreal y = startY;
+        const int layoutIdx = int(result.textLayouts.size());
+        while (true) {
+            QTextLine line = tl->createLine();
+            if (!line.isValid())
+                break;
+            line.setLineWidth(width);
+            line.setPosition(QPointF(x, y));
+            ed::TextFragment frag;
+            frag.containerId = id;
+            frag.sourceRange = {line.textStart(), line.textStart() + line.textLength()};
+            frag.rect = QRectF(x, y, width, line.height());
+            frag.layoutIndex = layoutIdx;
+            frag.lineIndex = line.lineNumber();
+            result.textFragments.push_back(frag);
+            y += line.height();
+        }
+        tl->endLayout();
+        result.textLayouts.push_back(tl);
+        const QRectF boxRect(x, startY, width, qMax<qreal>(20.0, y - startY));
+        result.containers.push_back({id, QStringLiteral("root"), boxRect, boxRect, boxRect});
+        return y;
+    };
+
+    const QString topText = QStringLiteral("Top container wide single line content 1234567890");
+    const QString midText = QStringLiteral("SoftWrapWord ").repeated(18);
+    const QString botText = QStringLiteral("NarrowLine ").repeated(8);
+
+    const auto makeTextNode = [](const QString& id, const QString& content) {
+        ed::ContainerNode node;
+        node.id = id;
+        node.type = ed::ContainerType::Text;
+        node.placement = ed::PlacementMode::Flow;
+        node.text.text = content;
+        node.text.paragraphs = {{{0, int(content.size())}, ed::ParagraphRole::Body, 1, {}, {}}};
+        return node;
+    };
+
+    ed::DocumentSnapshot doc;
+    doc.root.id = QStringLiteral("root");
+    doc.root.type = ed::ContainerType::Group;
+    doc.root.children = {
+        makeTextNode(QStringLiteral("top"), topText),
+        makeTextNode(QStringLiteral("mid"), midText),
+        makeTextNode(QStringLiteral("bot"), botText),
+    };
+
+    ed::LayoutResult layout;
+    layout.pageRect = QRectF(0, 0, 600, 900);
+    layout.contentRect = QRectF(40, 40, 520, 820);
+    qreal y = 40.0;
+    y = layoutWrapped(topText, 40.0, y, 500.0, QStringLiteral("top"), layout) + 20.0;
+    y = layoutWrapped(midText, 40.0, y, 220.0, QStringLiteral("mid"), layout) + 20.0;
+    layoutWrapped(botText, 40.0, y, 160.0, QStringLiteral("bot"), layout);
+
+    std::vector<ed::TextFragment> midFrags;
+    std::vector<ed::TextFragment> botFrags;
+    for (const auto& f : layout.textFragments) {
+        if (f.containerId == QStringLiteral("mid"))
+            midFrags.push_back(f);
+        else if (f.containerId == QStringLiteral("bot"))
+            botFrags.push_back(f);
+    }
+    check(midFrags.size() >= 3 && botFrags.size() >= 2,
+          QStringLiteral("fixture wraps mid container into >=3 lines and bot container into >=2 lines"));
+    if (midFrags.size() < 3 || botFrags.size() < 2)
+        return;
+
+    // 1. 倒数第二行按 End 后再按 Down：应留在当前容器并移到最后一行，不能直接跳入下一容器
+    const auto& penultimate = midFrags[midFrags.size() - 2];
+    const auto& lastMid = midFrags.back();
+    ei::InteractionState onPenultimate = ei::makeInitialState(
+        doc, layout, QStringLiteral("mid"), penultimate.sourceRange.start + 2);
+    const auto atPenultimateEnd = ei::applyKey(onPenultimate, makeKey(Qt::Key_End), doc, layout);
+    check(atPenultimateEnd.state.caret.offset == penultimate.sourceRange.end &&
+          qAbs(atPenultimateEnd.state.caret.rect.top() - penultimate.rect.top()) < 1.0,
+          QStringLiteral("End on penultimate soft-wrapped row keeps caret visually on penultimate row"));
+
+    const auto prematureCross = ei::tryCrossVertical(atPenultimateEnd.state, doc, layout, /*down=*/true);
+    check(!prematureCross.has_value(),
+          QStringLiteral("Down after End on penultimate row does NOT prematurely cross to next container"));
+
+    const auto movedToLast = ei::applyKey(atPenultimateEnd.state, makeKey(Qt::Key_Down), doc, layout);
+    check(movedToLast.state.caret.containerId == QStringLiteral("mid") &&
+          qAbs(movedToLast.state.caret.rect.top() - lastMid.rect.top()) < 1.0,
+          QStringLiteral("Down after End on penultimate row lands on the last row of the same container"));
+
+    const auto crossToBot = ei::tryCrossVertical(movedToLast.state, doc, layout, /*down=*/true);
+    check(crossToBot.has_value() && crossToBot->caret.containerId == QStringLiteral("bot") &&
+          qAbs(crossToBot->caret.rect.top() - botFrags.front().rect.top()) < 1.0,
+          QStringLiteral("Down from the actual last row crosses into bot's first visual row (even at wide X)"));
+
+    // 2. 对称场景：首行按 End 后按 Up，应跨入上方容器，不能被误判在第二行而卡死
+    const auto& firstMid = midFrags.front();
+    ei::InteractionState onFirst = ei::makeInitialState(
+        doc, layout, QStringLiteral("mid"), firstMid.sourceRange.start + 2);
+    const auto atFirstEnd = ei::applyKey(onFirst, makeKey(Qt::Key_End), doc, layout);
+    const auto crossToTop = ei::tryCrossVertical(atFirstEnd.state, doc, layout, /*down=*/false);
+    check(crossToTop.has_value() && crossToTop->caret.containerId == QStringLiteral("top"),
+          QStringLiteral("Up after End on first soft-wrapped row crosses up into upper container"));
+}
+
 int main(int argc, char** argv)
 {
     QGuiApplication app(argc, argv);
@@ -1671,6 +1788,7 @@ int main(int argc, char** argv)
     testRichClipboardAndInspection();
     testAlignmentGeometry();
     testAlignmentCaretNavigation();
+    testCrossContainerSoftWrapNavigation();
 
     out << "\n===== Interaction self-check: ";
     if (failures == 0)

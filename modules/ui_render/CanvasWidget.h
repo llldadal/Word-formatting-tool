@@ -1,4 +1,4 @@
- #pragma once
+#pragma once
 
 #include "ContainerDragEngine.h"
 #include "DocumentSnapshot.h"

@@ -1,5 +1,6 @@
 #include "CrossContainerCursor.h"
 #include "InteractionController.h"
+#include "Selection.h"
 #include "TextBoundary.h"
 
 #include <QTextLayout>
@@ -23,13 +24,16 @@ void collectTextNodes(const data::ContainerNode& node, std::vector<data::Contain
 
 QRectF findContainerContentBox(const data::ContainerId& id, const data::LayoutResult& layout)
 {
-    for (const auto& c : layout.containers) {
-        if (c.containerId == id) {
-            return c.contentRect;
-        }
-    }
     QRectF box;
     bool found = false;
+    for (const auto& c : layout.containers) {
+        if (c.containerId == id && c.contentRect.isValid()) {
+            box = found ? box.united(c.contentRect) : c.contentRect;
+            found = true;
+        }
+    }
+    if (found)
+        return box;
     for (const auto& f : layout.textFragments) {
         if (f.containerId == id) {
             box = found ? box.united(f.rect) : f.rect;
@@ -41,7 +45,8 @@ QRectF findContainerContentBox(const data::ContainerId& id, const data::LayoutRe
 
 int calculateTextOffsetAtX(const std::vector<const data::TextFragment*>& lineFrags,
                            qreal targetX,
-                           const data::LayoutResult& layout)
+                           const data::LayoutResult& layout,
+                           std::optional<qreal>* outVisualY = nullptr)
 {
     if (lineFrags.empty())
         return 0;
@@ -63,6 +68,9 @@ int calculateTextOffsetAtX(const std::vector<const data::TextFragment*>& lineFra
 
     if (!bestF)
         return 0;
+
+    if (outVisualY)
+        *outVisualY = bestF->rect.center().y();
 
     if (bestF->layoutIndex >= 0 && size_t(bestF->layoutIndex) < layout.textLayouts.size()) {
         const auto& tl = *layout.textLayouts[size_t(bestF->layoutIndex)];
@@ -182,7 +190,11 @@ std::optional<InteractionState> tryCrossVertical(const InteractionState& state,
         return std::nullopt;
 
     const auto currId = state.caret.containerId;
-    const qreal targetX = state.desiredCaretX.value_or(state.caret.rect.center().x());
+    const auto preferredY = state.caret.rect.isValid()
+        ? std::optional<qreal>(state.caret.rect.center().y()) : std::nullopt;
+    QRectF origin = caretRect(layout, currId, state.caret.offset, preferredY);
+    if (!origin.isValid())
+        origin = state.caret.rect;
 
     std::vector<const data::TextFragment*> currFrags;
     for (const auto& f : layout.textFragments) {
@@ -190,35 +202,38 @@ std::optional<InteractionState> tryCrossVertical(const InteractionState& state,
             currFrags.push_back(&f);
     }
 
-    if (!currFrags.empty()) {
-        qreal minTop = std::numeric_limits<qreal>::max();
-        qreal maxBottom = -std::numeric_limits<qreal>::max();
-        for (const auto* f : currFrags) {
-            if (f->rect.top() < minTop)
-                minTop = f->rect.top();
-            if (f->rect.bottom() > maxBottom)
-                maxBottom = f->rect.bottom();
-        }
-
-        const data::TextFragment* caretFrag = nullptr;
+    if (!origin.isValid() && !currFrags.empty()) {
+        const data::TextFragment* best = nullptr;
+        qreal closest = std::numeric_limits<qreal>::max();
         for (const auto* f : currFrags) {
             if (state.caret.offset >= f->sourceRange.start && state.caret.offset <= f->sourceRange.end) {
-                caretFrag = f;
-                if (state.caret.offset < f->sourceRange.end)
-                    break;
+                if (!preferredY) {
+                    best = f;
+                    if (state.caret.offset < f->sourceRange.end)
+                        break;
+                } else {
+                    const qreal dist = qAbs(f->rect.center().y() - *preferredY);
+                    if (dist < closest || (dist == closest && state.caret.offset < f->sourceRange.end)) {
+                        best = f;
+                        closest = dist;
+                    }
+                }
             }
         }
+        if (best)
+            origin = best->rect;
+    }
 
-        if (caretFrag) {
-            if (!down) {
-                // 向上移动：如果不是在当前容器首行，则不跨容器
-                if (caretFrag->rect.top() > minTop + 4.0)
-                    return std::nullopt;
-            } else {
-                // 向下移动：如果不是在当前容器末行，则不跨容器
-                if (caretFrag->rect.bottom() < maxBottom - 4.0)
-                    return std::nullopt;
-            }
+    const qreal targetX = state.desiredCaretX.value_or(
+        origin.isValid() ? origin.center().x() : state.caret.rect.center().x());
+
+    if (!currFrags.empty() && origin.isValid()) {
+        // 软换行或跨页折行边界的前后两行共享同一字符偏移，必须按光标实际所在的视觉行
+        // 判断当前方向在容器内是否仍有其它行，条件与容器内上下移动保持一致。
+        const qreal direction = down ? 1.0 : -1.0;
+        for (const auto* f : currFrags) {
+            if ((f->rect.top() - origin.top()) * direction > 0.5)
+                return std::nullopt;
         }
     }
 
@@ -279,20 +294,21 @@ std::optional<InteractionState> tryCrossVertical(const InteractionState& state,
     }
 
     int targetOffset = 0;
+    std::optional<qreal> targetVisualY;
     if (!targetFrags.empty()) {
         if (!down) {
             // 跨入上方容器：落在底行
-            qreal maxB = -std::numeric_limits<qreal>::max();
+            qreal maxTop = -std::numeric_limits<qreal>::max();
             for (const auto* f : targetFrags) {
-                if (f->rect.bottom() > maxB)
-                    maxB = f->rect.bottom();
+                if (f->rect.top() > maxTop)
+                    maxTop = f->rect.top();
             }
             std::vector<const data::TextFragment*> lineFrags;
             for (const auto* f : targetFrags) {
-                if (f->rect.bottom() >= maxB - 4.0)
+                if (f->rect.top() >= maxTop - 0.5)
                     lineFrags.push_back(f);
             }
-            targetOffset = calculateTextOffsetAtX(lineFrags, targetX, layout);
+            targetOffset = calculateTextOffsetAtX(lineFrags, targetX, layout, &targetVisualY);
         } else {
             // 跨入下方容器：落在首行
             qreal minT = std::numeric_limits<qreal>::max();
@@ -302,14 +318,16 @@ std::optional<InteractionState> tryCrossVertical(const InteractionState& state,
             }
             std::vector<const data::TextFragment*> lineFrags;
             for (const auto* f : targetFrags) {
-                if (f->rect.top() <= minT + 4.0)
+                if (f->rect.top() <= minT + 0.5)
                     lineFrags.push_back(f);
             }
-            targetOffset = calculateTextOffsetAtX(lineFrags, targetX, layout);
+            targetOffset = calculateTextOffsetAtX(lineFrags, targetX, layout, &targetVisualY);
         }
     }
 
     InteractionState newState = makeInitialState(doc, layout, bestTarget, targetOffset);
+    if (targetVisualY)
+        newState.caret.rect = caretRect(layout, bestTarget, targetOffset, targetVisualY);
     newState.pendingCharStyle = state.pendingCharStyle; // 保留待用字符格式
     newState.desiredCaretX = targetX;                   // 保留期望列 X 坐标
     return newState;

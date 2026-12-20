@@ -40,88 +40,83 @@ void ContainerOverlay::paintSelection(
     painter.setRenderHint(QPainter::Antialiasing, false);
 
     for (const auto& selectedId : selection.selectedIds) {
-        // 先在容器列表里找外框（含 padding）
-        QRectF boxRect;
-        bool found = false;
+        // 跨页容器在 layout.containers 中会有多个页切片，全部收集以便每页都能绘制选中框和手柄
+        std::vector<QRectF> boxRects;
         for (const auto& box : layout.containers) {
-            if (box.containerId == selectedId) {
-                boxRect = box.rect;
-                found = true;
-                break;
+            if (box.containerId == selectedId && box.rect.isValid()) {
+                boxRects.push_back(box.rect);
             }
         }
         bool isImage = false;
         for (const auto& img : layout.images) {
             if (img.containerId == selectedId) {
                 isImage = true;
-                if (!found) {
-                    boxRect = img.rect;
-                    found = true;
+                if (boxRects.empty() && img.rect.isValid()) {
+                    boxRects.push_back(img.rect);
                 }
                 break;
             }
         }
 
-        if (!found || !boxRect.isValid())
-            continue;
+        for (const auto& boxRect : boxRects) {
+            // 1. 绘制 1.5px 蓝色选中框
+            QPen borderPen(themeBlue, penWidth, Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin);
+            painter.setPen(borderPen);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRect(boxRect);
 
-        // 1. 绘制 1.5px 蓝色选中框
-        QPen borderPen(themeBlue, penWidth, Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin);
-        painter.setPen(borderPen);
-        painter.setBrush(Qt::NoBrush);
-        painter.drawRect(boxRect);
+            // 2. 绘制调节手柄
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            QPen handlePen(themeBlue, 1.0 / safeZoom);
+            QBrush handleBrush(Qt::white);
+            painter.setPen(handlePen);
+            painter.setBrush(handleBrush);
 
-        // 2. 绘制调节手柄
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        QPen handlePen(themeBlue, 1.0 / safeZoom);
-        QBrush handleBrush(Qt::white);
-        painter.setPen(handlePen);
-        painter.setBrush(handleBrush);
+            if (isImage) {
+                // 图片：绘制 4 个角点方形缩放手柄
+                const qreal cornerSize = 7.0 / safeZoom;
+                const auto drawCorner = [&](QPointF center) {
+                    painter.drawRect(QRectF(center.x() - cornerSize / 2.0,
+                                            center.y() - cornerSize / 2.0,
+                                            cornerSize, cornerSize));
+                };
+                drawCorner(boxRect.topLeft());
+                drawCorner(boxRect.topRight());
+                drawCorner(boxRect.bottomLeft());
+                drawCorner(boxRect.bottomRight());
 
-        if (isImage) {
-            // 图片：绘制 4 个角点方形缩放手柄
-            const qreal cornerSize = 7.0 / safeZoom;
-            const auto drawCorner = [&](QPointF center) {
-                painter.drawRect(QRectF(center.x() - cornerSize / 2.0,
-                                        center.y() - cornerSize / 2.0,
-                                        cornerSize, cornerSize));
-            };
-            drawCorner(boxRect.topLeft());
-            drawCorner(boxRect.topRight());
-            drawCorner(boxRect.bottomLeft());
-            drawCorner(boxRect.bottomRight());
+                // 尺寸足够时叠加 4 个边中点手柄（单轴拉伸）
+                const qreal minSpan = 24.0 / safeZoom;
+                const qreal edgeLong = 12.0 / safeZoom;
+                const qreal edgeShort = 5.0 / safeZoom;
+                if (boxRect.height() >= minSpan) {
+                    painter.drawRoundedRect(QRectF(boxRect.left() - edgeShort / 2.0, boxRect.center().y() - edgeLong / 2.0,
+                                                   edgeShort, edgeLong), 1.0 / safeZoom, 1.0 / safeZoom);
+                    painter.drawRoundedRect(QRectF(boxRect.right() - edgeShort / 2.0, boxRect.center().y() - edgeLong / 2.0,
+                                                   edgeShort, edgeLong), 1.0 / safeZoom, 1.0 / safeZoom);
+                }
+                if (boxRect.width() >= minSpan) {
+                    painter.drawRoundedRect(QRectF(boxRect.center().x() - edgeLong / 2.0, boxRect.top() - edgeShort / 2.0,
+                                                   edgeLong, edgeShort), 1.0 / safeZoom, 1.0 / safeZoom);
+                    painter.drawRoundedRect(QRectF(boxRect.center().x() - edgeLong / 2.0, boxRect.bottom() - edgeShort / 2.0,
+                                                   edgeLong, edgeShort), 1.0 / safeZoom, 1.0 / safeZoom);
+                }
+            } else {
+                // 非顶层文本与分组：绘制左右边缘中点宽度调节小手柄；顶层正文容器不绘制手柄
+                const bool showWidthHandles = !snapshot || !isTopLevelTextContainer(*snapshot, selectedId);
+                if (showWidthHandles) {
+                    const QPointF leftCenter(boxRect.left(), boxRect.center().y());
+                    const QPointF rightCenter(boxRect.right(), boxRect.center().y());
 
-            // 尺寸足够时叠加 4 个边中点手柄（单轴拉伸）
-            const qreal minSpan = 24.0 / safeZoom;
-            const qreal edgeLong = 12.0 / safeZoom;
-            const qreal edgeShort = 5.0 / safeZoom;
-            if (boxRect.height() >= minSpan) {
-                painter.drawRoundedRect(QRectF(boxRect.left() - edgeShort / 2.0, boxRect.center().y() - edgeLong / 2.0,
-                                               edgeShort, edgeLong), 1.0 / safeZoom, 1.0 / safeZoom);
-                painter.drawRoundedRect(QRectF(boxRect.right() - edgeShort / 2.0, boxRect.center().y() - edgeLong / 2.0,
-                                               edgeShort, edgeLong), 1.0 / safeZoom, 1.0 / safeZoom);
+                    const QRectF leftHandle(leftCenter.x() - handleW / 2.0, leftCenter.y() - handleH / 2.0, handleW, handleH);
+                    const QRectF rightHandle(rightCenter.x() - handleW / 2.0, rightCenter.y() - handleH / 2.0, handleW, handleH);
+
+                    painter.drawRoundedRect(leftHandle, 1.0 / safeZoom, 1.0 / safeZoom);
+                    painter.drawRoundedRect(rightHandle, 1.0 / safeZoom, 1.0 / safeZoom);
+                }
             }
-            if (boxRect.width() >= minSpan) {
-                painter.drawRoundedRect(QRectF(boxRect.center().x() - edgeLong / 2.0, boxRect.top() - edgeShort / 2.0,
-                                               edgeLong, edgeShort), 1.0 / safeZoom, 1.0 / safeZoom);
-                painter.drawRoundedRect(QRectF(boxRect.center().x() - edgeLong / 2.0, boxRect.bottom() - edgeShort / 2.0,
-                                               edgeLong, edgeShort), 1.0 / safeZoom, 1.0 / safeZoom);
-            }
-        } else {
-            // 非顶层文本与分组：绘制左右边缘中点宽度调节小手柄；顶层正文容器不绘制手柄
-            const bool showWidthHandles = !snapshot || !isTopLevelTextContainer(*snapshot, selectedId);
-            if (showWidthHandles) {
-                const QPointF leftCenter(boxRect.left(), boxRect.center().y());
-                const QPointF rightCenter(boxRect.right(), boxRect.center().y());
-
-                const QRectF leftHandle(leftCenter.x() - handleW / 2.0, leftCenter.y() - handleH / 2.0, handleW, handleH);
-                const QRectF rightHandle(rightCenter.x() - handleW / 2.0, rightCenter.y() - handleH / 2.0, handleW, handleH);
-
-                painter.drawRoundedRect(leftHandle, 1.0 / safeZoom, 1.0 / safeZoom);
-                painter.drawRoundedRect(rightHandle, 1.0 / safeZoom, 1.0 / safeZoom);
-            }
+            painter.setRenderHint(QPainter::Antialiasing, false);
         }
-        painter.setRenderHint(QPainter::Antialiasing, false);
     }
 
     painter.restore();
@@ -136,19 +131,18 @@ void ContainerOverlay::paintHoverBorder(
     if (hoveredId.isEmpty())
         return;
 
+    const qreal safeZoom = qMax(0.1, zoom);
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    QPen hoverPen(theme::Hover, 1.0 / safeZoom, Qt::DashLine);
+    painter.setPen(hoverPen);
+    painter.setBrush(Qt::NoBrush);
     for (const auto& box : layout.containers) {
         if (box.containerId == hoveredId && box.rect.isValid()) {
-            const qreal safeZoom = qMax(0.1, zoom);
-            painter.save();
-            painter.setRenderHint(QPainter::Antialiasing, false);
-            QPen hoverPen(theme::Hover, 1.0 / safeZoom, Qt::DashLine);
-            painter.setPen(hoverPen);
-            painter.setBrush(Qt::NoBrush);
             painter.drawRect(box.rect);
-            painter.restore();
-            return;
         }
     }
+    painter.restore();
 }
 
 void ContainerOverlay::paintEmptyPlaceholder(

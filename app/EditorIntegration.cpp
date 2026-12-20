@@ -472,7 +472,8 @@ bool EditorIntegration::showContextMenu(QPointF paperPoint, QPoint globalPositio
 
     const auto hit = interaction::hitTestScene(paperPoint, session_.layout(), session_.snapshot(),
                                                 session_.containerSelection(), canvas_->zoom());
-    if (isContainerHit(hit) && !session_.containerSelection().isSelected(hit.containerId))
+    if ((isContainerHit(hit) || hit.type == interaction::ContainerHitType::GroupBlankArea) &&
+        !session_.containerSelection().isSelected(hit.containerId))
         session_.selectContainer(hit.containerId);
     else if (hit.type == interaction::ContainerHitType::TextFragment ||
              hit.type == interaction::ContainerHitType::PageBlankArea)

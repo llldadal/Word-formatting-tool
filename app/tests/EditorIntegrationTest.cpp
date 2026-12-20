@@ -767,6 +767,77 @@ void testObjectDragAndRichClipboard(MainWindow& window, app::EditorSession& sess
           "Redo must restore the resize");
 }
 
+void testSoftWrapCrossContainerAndEdgeCases(MainWindow& window, app::EditorSession& session, QWidget& input)
+{
+    auto& canvas = *window.canvas();
+    action(window, "actionZoomActual").trigger();
+    check(session.newDocument(), "Could not create document for soft-wrap navigation test");
+
+    const auto firstBoxId = session.state().caret.containerId;
+    sendKey(input, Qt::Key_unknown, {}, QStringLiteral("SoftWrapNavigationWord ").repeated(20));
+    check(session.addContainer(data::ContainerType::Text, {}), "Could not add second text container");
+    const auto secondBoxId = session.state().caret.containerId;
+    sendKey(input, Qt::Key_unknown, {}, QStringLiteral("Second text box line ").repeated(10));
+
+    std::vector<data::TextFragment> firstRows;
+    std::vector<data::TextFragment> secondRows;
+    for (const auto& f : session.layout().textFragments) {
+        if (f.containerId == firstBoxId)
+            firstRows.push_back(f);
+        else if (f.containerId == secondBoxId)
+            secondRows.push_back(f);
+    }
+    check(firstRows.size() >= 3 && secondRows.size() >= 2,
+          "Expected multiple soft-wrapped rows in both text containers");
+
+    const auto& penultimateRow = firstRows[firstRows.size() - 2];
+    const auto& lastRow = firstRows.back();
+    clickAt(input, canvas.paperToWidget(penultimateRow.rect.center()));
+    check(session.state().caret.containerId == firstBoxId &&
+          qAbs(session.state().caret.rect.top() - penultimateRow.rect.top()) < 1.0,
+          "Click must place caret on the penultimate row of the first container");
+
+    sendKey(input, Qt::Key_End);
+    check(session.state().caret.offset == penultimateRow.sourceRange.end &&
+          qAbs(session.state().caret.rect.top() - penultimateRow.rect.top()) < 1.0,
+          "End on penultimate soft-wrapped row must keep visual caret on that row");
+
+    sendKey(input, Qt::Key_Down);
+    check(session.state().caret.containerId == firstBoxId &&
+          qAbs(session.state().caret.rect.top() - lastRow.rect.top()) < 1.0,
+          "Down after End on penultimate row must move to the last row of the same container");
+
+    sendKey(input, Qt::Key_Down);
+    check(session.state().caret.containerId == secondBoxId &&
+          qAbs(session.state().caret.rect.top() - secondRows.front().rect.top()) < 1.0,
+          "Down from the last row must cross to the first row of the next container");
+
+    // 多段落非末段段尾样式回显应与该段末尾字符一致
+    check(session.newDocument(), "Could not reset document for paragraph-end style check");
+    const auto styleBoxId = session.state().caret.containerId;
+    sendKey(input, Qt::Key_unknown, {}, QStringLiteral("AB\nCD"));
+    session.select({styleBoxId, 0}, {styleBoxId, 2});
+    action(window, "actionBold").trigger();
+    session.select({styleBoxId, 2}, {styleBoxId, 2});
+    session.select({styleBoxId, 4}, {styleBoxId, 4});
+    // 清掉点击之前残留的 pendingCharStyle：通过新建快照重载测试纯文档态段尾回显
+    const auto savedSnapshot = session.snapshot();
+    check(session.loadSnapshot(savedSnapshot), "Could not reload multi-paragraph style fixture");
+    session.select({styleBoxId, 2}, {styleBoxId, 2});
+    check(session.currentStyle().bold && action(window, "actionBold").isChecked(),
+          "Caret at the end of a bold first paragraph must reflect bold in currentStyle and toolbar");
+
+    // 删除全部文本容器（空页面）后按键与全选不应产生无效编辑错误或脏选区
+    session.selectContainer(styleBoxId);
+    sendKey(input, Qt::Key_Delete);
+    check(session.snapshot().root.children.empty() && session.state().caret.containerId.isEmpty(),
+          "Deleting the sole text container must leave an empty page");
+    action(window, "actionSelectAll").trigger();
+    sendKey(input, Qt::Key_unknown, {}, QStringLiteral("x"));
+    check(!session.state().selection.has_value() && session.snapshot().root.children.empty(),
+          "Typing or SelectAll on an empty page must be ignored cleanly");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -796,6 +867,7 @@ int main(int argc, char** argv)
     testRibbonAndZoom(window, session);
     testObjectDragAndRichClipboard(window, session);
     testPagedEditing(window, session, output);
+    testSoftWrapCrossContainerAndEdgeCases(window, session, *input);
     check(session.newDocument() &&
           session.exportTo(output.filePath(QStringLiteral("missing/failure.docx"))).status == io::DocxExportStatus::IoError,
           "An invalid export path must return an IO error");
