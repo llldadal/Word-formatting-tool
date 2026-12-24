@@ -84,7 +84,7 @@ shared 里的头文件包含完整公共契约及必要的字段类型，例如�
   - `EditorIO` 新增 `buildDocx(doc, PagedLayoutResult)` 与 `exportDocx(doc, PagedLayoutResult, filePath)` 重载（同时保留原单页重载以兼容既有自测），`EditorIO` 继续只依赖 `EditorData`。
   - 跨页浮动对象按所在页（或向前最近一页）的 `textFragments` 反推父容器段落下标，将 `<wp:anchor>` 锚定到对应页段落；`PagedLayoutResult::issues` 按类型分别映射为 `IoError` 或 `CompatibilityError` 并拒绝导出。
   - `EditorSession::exportTo()` 直接使用当前 `pagedLayout_`，不再重跑旧单页排版。
-  - 已知待办：`DocxExporter` 尚未接入 `resolveParagraphStyle()` / `styles.xml` 中的标题默认字号与粗体样式。
+  - `DocxExporter` 与 `styles.xml` 已与排版模块对齐标题默认字号与粗体（`Title` 19.5pt、`Heading1~9` 18~12pt），并支持段落/局部显式取消粗体（`<w:b w:val="0"/>`）。
 
 每个模块当前的 cpp 文件是带职责注释的编译占位文件。负责人可以增加自己的头文件和实现，并将文件显式写入本模块的 CMakeLists.txt，使 Qt Creator 能在项目树中显示。
 

@@ -389,6 +389,52 @@ int main(int argc, char** argv)
         check(!indentXml.contains(QStringLiteral("w:line=\"0\"")),
               "zero line height does not emit w:line=0");
 
+        // 标题样式默认值：styles.xml 定义字号与粗体；段落未覆盖时继承角色默认，显式 false 时写 w:b val="0"。
+        check(QString::fromUtf8(stylesBytes).contains(
+                  QStringLiteral("<w:style w:type=\"paragraph\" w:styleId=\"Title\">"
+                                 "<w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>"
+                                 "<w:rPr><w:b/><w:sz w:val=\"39\"/><w:szCs w:val=\"39\"/></w:rPr></w:style>")),
+              "Title style carries default bold and 19.5pt size");
+        check(QString::fromUtf8(stylesBytes).contains(
+                  QStringLiteral("<w:style w:type=\"paragraph\" w:styleId=\"Heading3\">"
+                                 "<w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>"
+                                 "<w:pPr><w:outlineLvl w:val=\"2\"/></w:pPr>"
+                                 "<w:rPr><w:b/><w:sz w:val=\"30\"/><w:szCs w:val=\"30\"/></w:rPr></w:style>")),
+              "Heading3 style carries default bold and 15pt size");
+
+        ed::DocumentSnapshot h3Doc = f01.document;
+        for (auto& node : h3Doc.root.children) {
+            if (node.type == ed::ContainerType::Text && !node.text.paragraphs.empty()) {
+                node.text.defaultStyle.fontSizePt = 12;
+                node.text.defaultStyle.bold = false;
+                node.text.paragraphs[0].role = ed::ParagraphRole::Heading;
+                node.text.paragraphs[0].headingLevel = 3;
+                node.text.paragraphs[0].defaultStyle = {};
+                break;
+            }
+        }
+        const DocxBuildResult rh3 = buildDocx(h3Doc, l01);
+        QByteArray rh3Bytes;
+        zipEntry(rh3.package, QStringLiteral("word/document.xml"), &rh3Bytes);
+        const QString rh3Xml = QString::fromUtf8(rh3Bytes);
+        check(rh3.result.ok()
+                  && rh3Xml.contains(QStringLiteral("<w:b/>"))
+                  && rh3Xml.contains(QStringLiteral("<w:sz w:val=\"30\"/>")),
+              "Heading3 without explicit override inherits bold and 15pt in run");
+
+        for (auto& node : h3Doc.root.children) {
+            if (node.type == ed::ContainerType::Text && !node.text.paragraphs.empty()) {
+                node.text.paragraphs[0].defaultStyle.bold = false;
+                break;
+            }
+        }
+        const DocxBuildResult rh3NoBold = buildDocx(h3Doc, l01);
+        QByteArray rh3NoBoldBytes;
+        zipEntry(rh3NoBold.package, QStringLiteral("word/document.xml"), &rh3NoBoldBytes);
+        check(rh3NoBold.result.ok()
+                  && QString::fromUtf8(rh3NoBoldBytes).contains(QStringLiteral("<w:b w:val=\"0\"/>")),
+              "Heading3 explicit bold=false emits w:b val=0");
+
         // 标题级别超出 1..9 时收敛到已定义的样式。
         ed::DocumentSnapshot headingDoc = f01.document;
         for (auto& node : headingDoc.root.children) {

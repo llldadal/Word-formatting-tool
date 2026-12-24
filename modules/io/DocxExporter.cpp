@@ -123,6 +123,30 @@ void applyOverride(TextStyle* style, const TextStyleOverride& o)
     if (o.underline) style->underline = *o.underline;
 }
 
+// 与 layout::resolveParagraphStyle 保持同一套角色默认字号与粗体规则，
+// 避免 EditorIO 反向依赖 EditorLayout。
+qreal headingFontSizePt(int level)
+{
+    static constexpr qreal sizes[] = {18, 16.5, 15, 14, 13, 12, 12, 12, 12};
+    return sizes[qBound(1, level, 9) - 1];
+}
+
+void applyRoleDefault(TextStyle* style, const ParagraphInfo& info)
+{
+    switch (info.role) {
+    case ParagraphRole::Body:
+        break;
+    case ParagraphRole::Title:
+        style->fontSizePt = 19.5;
+        style->bold = true;
+        break;
+    case ParagraphRole::Heading:
+        style->fontSizePt = headingFontSizePt(info.headingLevel);
+        style->bold = true;
+        break;
+    }
+}
+
 // ---------- 生成计划 ----------
 
 struct MediaItem {
@@ -250,7 +274,7 @@ struct ParaOut {
     QString pStyle;     // 空 表示普通正文。
 };
 
-QString runXml(const QString& text, const TextStyle& style)
+QString runXml(const QString& text, const TextStyle& style, bool roleIsBold = false)
 {
     // CT_RPr 的子元素有固定顺序：rFonts → b → i → color → sz → szCs → u。
     // 顺序写错时 Word 会忽略整段 rPr，表现为字体、字号、下划线全部失效。
@@ -259,7 +283,11 @@ QString runXml(const QString& text, const TextStyle& style)
         const QString f = escapeXml(style.fontFamily);
         rpr += QStringLiteral("<w:rFonts w:ascii=\"%1\" w:hAnsi=\"%1\" w:eastAsia=\"%1\" w:cs=\"%1\"/>").arg(f);
     }
-    if (style.bold) rpr += QStringLiteral("<w:b/>");
+    if (style.bold)
+        rpr += QStringLiteral("<w:b/>");
+    else if (roleIsBold)
+        // styles.xml 的 Title/Heading 自带 <w:b/>，显式取消粗体时必须写 val="0"。
+        rpr += QStringLiteral("<w:b w:val=\"0\"/>");
     if (style.italic) rpr += QStringLiteral("<w:i/>");
     rpr += QStringLiteral("<w:color w:val=\"%1\"/>").arg(colorHex(style.color));
     const int sz = toHalfPoints(style.fontSizePt);
@@ -354,17 +382,22 @@ QString paragraphXml(const ContainerNode& node, const ParagraphInfo* info,
     bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
 
     QString runs = leadRuns;
+    const bool roleIsBold = info && (info->role == ParagraphRole::Title
+                                     || info->role == ParagraphRole::Heading);
     for (size_t i = 0; i + 1 < bounds.size(); ++i) {
         const int a = bounds[i];
         const int b = bounds[i + 1];
         if (a >= b) continue;
         TextStyle style = node.text.defaultStyle;
-        if (info) applyOverride(&style, info->defaultStyle);
+        if (info) {
+            applyRoleDefault(&style, *info);
+            applyOverride(&style, info->defaultStyle);
+        }
         for (const auto& span : node.text.formatSpans)
             if (span.range.start <= a && b <= span.range.end)
                 applyOverride(&style, span.style);
         const QString segment = text.mid(a, b - a);
-        if (!segment.isEmpty()) runs += runXml(segment, style);
+        if (!segment.isEmpty()) runs += runXml(segment, style, roleIsBold);
     }
     return QStringLiteral("<w:p>%1%2</w:p>")
         .arg(pPr.isEmpty() ? QString() : QStringLiteral("<w:pPr>%1</w:pPr>").arg(pPr),
@@ -777,18 +810,22 @@ QString stylesXml()
         "<w:name w:val=\"Normal\"/><w:qFormat/></w:style>"
         "<w:style w:type=\"paragraph\" w:styleId=\"Title\">"
         "<w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>"
+        "<w:rPr><w:b/><w:sz w:val=\"39\"/><w:szCs w:val=\"39\"/></w:rPr>"
         "</w:style>");
     for (int level = 1; level <= 9; ++level) {
         // outlineLvl 属于 CT_PPr，不能直接挂在 w:style 下面。放进 w:pPr
         // 才能让大纲级别生效，Word 的导航窗格和目录也才能认出标题层级。
+        const int sz = toHalfPoints(headingFontSizePt(level));
         xml += QStringLiteral(
                    "<w:style w:type=\"paragraph\" w:styleId=\"Heading%1\">"
                    "<w:name w:val=\"heading %1\"/><w:basedOn w:val=\"Normal\"/>"
                    "<w:next w:val=\"Normal\"/><w:qFormat/>"
                    "<w:pPr><w:outlineLvl w:val=\"%2\"/></w:pPr>"
+                   "<w:rPr><w:b/><w:sz w:val=\"%3\"/><w:szCs w:val=\"%3\"/></w:rPr>"
                    "</w:style>")
                    .arg(level)
-                   .arg(level - 1);
+                   .arg(level - 1)
+                   .arg(sz);
     }
     xml += QStringLiteral("</w:styles>");
     return xml;
