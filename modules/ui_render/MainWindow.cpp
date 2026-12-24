@@ -3,6 +3,7 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFile>
@@ -79,7 +80,13 @@ MainWindow::MainWindow(QWidget* parent)
     });
     connect(ui->actionShowBoxes, &QAction::toggled, canvas(), &CanvasWidget::setShowLayoutBoxes);
     connect(canvas(), &CanvasWidget::zoomChanged, this, &MainWindow::showZoom);
-    connect(scrollArea()->verticalScrollBar(), &QScrollBar::valueChanged, this, &MainWindow::showPageNumber);
+    connect(scrollArea()->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+        showPageNumber();
+        canvas()->update();
+    });
+    connect(scrollArea()->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+        canvas()->update();
+    });
     connect(canvas(), &CanvasWidget::zoomWheelRequested, this, [this](int delta, const QPointF& globalPos) {
         const auto anchor = scrollArea()->viewport()->mapFromGlobal(globalPos);
         setZoom(canvas()->zoom() * std::pow(1.1, static_cast<qreal>(delta) / 120.0), anchor);
@@ -116,6 +123,9 @@ QScrollArea* MainWindow::scrollArea() const
 void MainWindow::buildActions()
 {
     m_actions.newDocument = ui->actionNew;
+    m_actions.open = ui->actionOpen;
+    m_actions.save = ui->actionSave;
+    m_actions.saveAs = ui->actionSaveAs;
     m_actions.exportWord = ui->actionExportWord;
     m_actions.selectAll = ui->actionSelectAll;
     m_actions.bold = ui->actionBold;
@@ -192,9 +202,9 @@ void MainWindow::buildTitleCorner()
     corner->setObjectName(QStringLiteral("titleCorner"));
     auto* layout = new QHBoxLayout(corner);
     layout->setContentsMargins(6, 2, 8, 2);
-    auto* title = new QLabel(tr("未命名文档"), corner);
-    title->setObjectName(QStringLiteral("docTitle"));
-    layout->addWidget(title);
+    m_titleLabel = new QLabel(tr("未命名文档"), corner);
+    m_titleLabel->setObjectName(QStringLiteral("docTitle"));
+    layout->addWidget(m_titleLabel);
     layout->addWidget(separator(corner));
     layout->addWidget(buttonFor(m_actions.undo, corner));
     layout->addWidget(buttonFor(m_actions.redo, corner));
@@ -364,6 +374,29 @@ void MainWindow::showCaretOffset(std::optional<int> offset)
     m_caretLabel->setVisible(offset.has_value());
     if (offset)
         m_caretLabel->setText(tr("光标：%1").arg(*offset));
+}
+
+void MainWindow::setDocumentTitleText(const QString& title, bool dirty)
+{
+    const QString name = title.isEmpty() ? tr("未命名文档") : title;
+    const QString display = dirty ? QStringLiteral("%1 *").arg(name) : name;
+    if (m_titleLabel)
+        m_titleLabel->setText(display);
+    setWindowTitle(QStringLiteral("%1 - %2").arg(display, tr("文档编辑器")));
+}
+
+void MainWindow::setCloseHandler(std::function<bool()> handler)
+{
+    m_closeHandler = std::move(handler);
+}
+
+void MainWindow::closeEvent(QCloseEvent* event)
+{
+    if (m_closeHandler && !m_closeHandler()) {
+        event->ignore();
+        return;
+    }
+    QMainWindow::closeEvent(event);
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)

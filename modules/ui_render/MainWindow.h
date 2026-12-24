@@ -6,6 +6,7 @@
 
 #include <QMainWindow>
 #include <array>
+#include <functional>
 #include <optional>
 
 namespace Ui {
@@ -28,6 +29,9 @@ class MainWindow : public QMainWindow
 public:
     struct EditorActions {
         QAction* newDocument = nullptr;
+        QAction* open = nullptr;
+        QAction* save = nullptr;
+        QAction* saveAs = nullptr;
         QAction* exportWord = nullptr;
         QAction* selectAll = nullptr;
         QAction* cut = nullptr;
@@ -59,9 +63,12 @@ public:
                           const editor::data::LayoutResult& result,
                           const editor::layout::v02::PagedLayoutResult* pages = nullptr);
     void showCaretOffset(std::optional<int> offset);
+    void setDocumentTitleText(const QString& title, bool dirty);
+    void setCloseHandler(std::function<bool()> handler);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
 
 private:
     void buildActions();
@@ -79,10 +86,12 @@ private:
     QDoubleSpinBox* m_sizeSpin = nullptr;
     QComboBox* m_styleCombo = nullptr;
 
+    QLabel* m_titleLabel = nullptr;
     QLabel* m_pointerLabel = nullptr;
     QLabel* m_pageLabel = nullptr;
     QLabel* m_caretLabel = nullptr;
     QLabel* m_overflowLabel = nullptr;
     QLabel* m_zoomLabel = nullptr;
     QSlider* m_zoomSlider = nullptr;
+    std::function<bool()> m_closeHandler;
 };

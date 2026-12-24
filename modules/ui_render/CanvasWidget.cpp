@@ -33,6 +33,7 @@ CanvasWidget::CanvasWidget(QWidget* parent)
 {
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_InputMethodEnabled, true);
+    setAttribute(Qt::WA_OpaquePaintEvent, true);
     setMouseTracking(true);
     setCursor(Qt::IBeamCursor);
 
@@ -247,10 +248,11 @@ void CanvasWidget::rebuildGeometry()
 void CanvasWidget::paintEvent(QPaintEvent* event)
 {
     QPainter painter(this);
+    // 先在关闭抗锯齿的情况下填充背景并略微外扩，避免非整数 DPI 下滚动条带接缝残留。
+    painter.fillRect(event->rect().adjusted(-2, -2, 2, 2), theme::Canvas);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.fillRect(event->rect(), theme::Canvas);
 
     if (m_result.documentRevision != m_snapshot.revision)
         return;

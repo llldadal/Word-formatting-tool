@@ -2,6 +2,7 @@
 // 校验包结构、XML 内容和错误分支。不依赖文档、排版或界面组的实现。
 // 输出全部使用 ASCII，避免 Qt Creator 控制台按本地编码显示成乱码。
 
+#include "DocumentStorage.h"
 #include "DocxExporter.h"
 #include "ZipWriter.h"
 #include "TestFixtures.h"
@@ -498,6 +499,71 @@ int main(int argc, char** argv)
             check(ok, QString("case %1 document.xml is well-formed XML")
                           .arg(QLatin1String(id)));
         }
+    }
+
+    // ---- 分页导出与工程保存/加载自检（EditorIO 仅依赖 EditorData） ----
+    {
+        const LayoutCase f02 = makeLayoutCase(QStringLiteral("02"));
+        const auto single02 = makeStandardLayout(QStringLiteral("02"));
+
+        // 构造一个两页的 PagedLayoutResult，验证跨页浮动对象锚定与 issue 拦截。
+        ed::PagedLayoutResult paged;
+        paged.documentRevision = f02.document.revision;
+        paged.textLayouts = single02.textLayouts;
+        ed::LayoutPage page0;
+        page0.pageRect = single02.pageRect;
+        page0.contentRect = single02.contentRect;
+        page0.layoutBounds = single02.pageRect;
+        ed::LayoutPage page1 = page0;
+        for (const auto& c : single02.containers) {
+            if (c.containerId == QStringLiteral("photo1"))
+                page1.containers.push_back(c);
+            else
+                page0.containers.push_back(c);
+        }
+        page1.images = single02.images;
+        for (const auto& frag : single02.textFragments) {
+            if (frag.containerId == QStringLiteral("body") && frag.sourceRange.start >= 40)
+                page1.textFragments.push_back(frag);
+            else
+                page0.textFragments.push_back(frag);
+        }
+        paged.pages = {page0, page1};
+
+        const DocxBuildResult rp = buildDocx(f02.document, paged);
+        QByteArray pBytes;
+        zipEntry(rp.package, QStringLiteral("word/document.xml"), &pBytes);
+        const QString pXml = QString::fromUtf8(pBytes);
+        check(rp.result.ok() && pXml.contains(QStringLiteral("<wp:anchor")),
+              "paged buildDocx exports valid floating anchor");
+
+        // 携带兼容性 issue 时必须拒绝导出。
+        auto withIssue = paged;
+        withIssue.issues.push_back({ed::LayoutIssueKind::TextRowDoesNotFit,
+                                    QStringLiteral("body"),
+                                    QStringLiteral("row too wide"),
+                                    std::nullopt});
+        const DocxBuildResult ri = buildDocx(f02.document, withIssue);
+        check(ri.result.status == DocxExportStatus::CompatibilityError
+                  && ri.result.containerId == QStringLiteral("body"),
+              "paged buildDocx rejects oversized layout issue");
+
+        // 保存/加载往返一致性（确定性 ZIP + JSON + PNG）。
+        editor::io::DocumentIoResult s1, s2;
+        const QByteArray a = editor::io::serializeDocument(f02.document, &s1);
+        const QByteArray b = editor::io::serializeDocument(f02.document, &s2);
+        check(s1.ok() && s2.ok() && !a.isEmpty() && a == b,
+              "serializeDocument is deterministic");
+        const auto loaded = editor::io::deserializeDocument(a);
+        check(loaded.result.ok()
+                  && loaded.snapshot.revision == f02.document.revision
+                  && loaded.snapshot.page.size == f02.document.page.size
+                  && loaded.snapshot.resources.size() == f02.document.resources.size()
+                  && loaded.snapshot.root.children.size() == f02.document.root.children.size(),
+              "deserializeDocument restores snapshot faithfully");
+        const auto bad = editor::io::deserializeDocument(QByteArray("bad"));
+        check(bad.result.status == editor::io::DocumentIoStatus::FormatError,
+              "deserializeDocument rejects invalid bytes");
     }
 
     std::printf("===== IO self-check: %s =====\n",

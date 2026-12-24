@@ -22,11 +22,15 @@ private:
     void refresh(bool layoutChanged);
     void refreshToolbar();
     void refreshContainerFeedback();
+    void refreshDocumentTitle();
+    bool confirmDiscardChanges();
     void setCharStyle(const data::TextStyleOverride& style);
     void setParagraphRole(int level);
     void runAction(interaction::EditActionKind kind);
     void copyOrCut(bool cut);
     void insertImage(data::PlacementMode placement);
+    void openFile();
+    bool saveFile(bool forceSaveAs);
     void exportWord();
 
     bool pointerPress(QPointF paperPoint, Qt::KeyboardModifiers modifiers);
@@ -57,6 +61,7 @@ private:
     std::optional<ContainerDrag> drag_;
     std::optional<interaction::DragDropPlan> dragPlan_;
     data::ContainerId hovered_;
+    QString lastDirectory_;
     std::unique_ptr<QMenu> contextMenu_;
 };
 

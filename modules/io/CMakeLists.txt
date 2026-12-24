@@ -3,6 +3,8 @@ add_library(EditorIO STATIC
     IoModule.cpp
     ZipWriter.h
     ZipWriter.cpp
+    DocumentStorage.h
+    DocumentStorage.cpp
     DocxExportTypes.h
     DocxExporter.h
     DocxExporter.cpp

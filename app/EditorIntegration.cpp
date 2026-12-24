@@ -14,10 +14,12 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFontComboBox>
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QInputMethod>
+#include <QMessageBox>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
@@ -46,17 +48,25 @@ EditorIntegration::EditorIntegration(MainWindow& window)
     bindActions();
     bindCanvas();
     connect(&session_, &EditorSession::changed, this, &EditorIntegration::refresh);
+    connect(&session_, &EditorSession::documentMetaChanged, this, &EditorIntegration::refreshDocumentTitle);
     connect(&session_, &EditorSession::editRejected, this, [this](const QString& reason) {
         window_.statusBar()->showMessage(reason, 8000);
+    });
+    window_.setCloseHandler([this] {
+        cancelGesture();
+        QGuiApplication::inputMethod()->commit();
+        return confirmDiscardChanges();
     });
     connect(scroll_->horizontalScrollBar(), &QScrollBar::valueChanged, canvas_, &CanvasWidget::refreshInputMethod);
     connect(scroll_->verticalScrollBar(), &QScrollBar::valueChanged, canvas_, &CanvasWidget::refreshInputMethod);
     refresh(true);
+    refreshDocumentTitle();
     canvas_->setFocus();
 }
 
 EditorIntegration::~EditorIntegration()
 {
+    window_.setCloseHandler({});
     canvas_->setInputHandlers({});
 }
 
@@ -91,11 +101,19 @@ void EditorIntegration::bindActions()
     const auto& actions = window_.editorActions();
     connect(actions.newDocument, &QAction::triggered, this, [this] {
         cancelGesture();
+        QGuiApplication::inputMethod()->commit();
+        if (!confirmDiscardChanges()) {
+            canvas_->setFocus();
+            return;
+        }
         QGuiApplication::inputMethod()->reset();
         if (session_.newDocument())
             window_.statusBar()->showMessage(QStringLiteral("已新建文档"), 3000);
         canvas_->setFocus();
     });
+    connect(actions.open, &QAction::triggered, this, &EditorIntegration::openFile);
+    connect(actions.save, &QAction::triggered, this, [this] { saveFile(false); });
+    connect(actions.saveAs, &QAction::triggered, this, [this] { saveFile(true); });
     connect(actions.exportWord, &QAction::triggered, this, &EditorIntegration::exportWord);
     connect(actions.selectAll, &QAction::triggered, this, [this] {
         cancelGesture();
@@ -207,6 +225,7 @@ void EditorIntegration::refresh(bool layoutChanged)
     const bool hasTextCaret = session_.containerSelection().empty() && !state.caret.containerId.isEmpty();
     window_.showCaretOffset(hasTextCaret ? std::optional<int>(state.caret.offset) : std::nullopt);
     refreshToolbar();
+    refreshDocumentTitle();
     if (const auto rect = canvas_->caretRectInWidget(); canvas_->hasFocus() && rect.isValid()) {
         const auto point = rect.center().toPoint();
         scroll_->ensureVisible(point.x(), point.y(), 16, 16);
@@ -540,6 +559,93 @@ void EditorIntegration::insertImage(data::PlacementMode placement)
         scroll_->ensureVisible(point.x(), point.y(), 24, 24);
     }
     window_.statusBar()->showMessage(QStringLiteral("已插入图片"), 3000);
+}
+
+void EditorIntegration::refreshDocumentTitle()
+{
+    const QString path = session_.currentFilePath();
+    const QString title = path.isEmpty() ? QString() : QFileInfo(path).fileName();
+    window_.setDocumentTitleText(title, session_.isDirty());
+}
+
+bool EditorIntegration::confirmDiscardChanges()
+{
+    if (!session_.isDirty())
+        return true;
+    const QString name = session_.currentFilePath().isEmpty()
+        ? QStringLiteral("未命名文档")
+        : QFileInfo(session_.currentFilePath()).fileName();
+    const auto choice = QMessageBox::question(
+        &window_,
+        QStringLiteral("未保存的更改"),
+        QStringLiteral("“%1”有未保存的更改，是否先保存？").arg(name),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+        QMessageBox::Save);
+    if (choice == QMessageBox::Cancel)
+        return false;
+    if (choice == QMessageBox::Save)
+        return saveFile(false);
+    return true;
+}
+
+void EditorIntegration::openFile()
+{
+    cancelGesture();
+    QGuiApplication::inputMethod()->commit();
+    if (!confirmDiscardChanges()) {
+        canvas_->setFocus();
+        return;
+    }
+    const QString path = QFileDialog::getOpenFileName(
+        &window_,
+        QStringLiteral("打开文档"),
+        lastDirectory_,
+        QStringLiteral("文档工程 (*.qdoc);;所有文件 (*)"));
+    canvas_->setFocus();
+    if (path.isEmpty())
+        return;
+    lastDirectory_ = QFileInfo(path).absolutePath();
+    QGuiApplication::inputMethod()->reset();
+    const auto result = session_.openFile(path);
+    if (result.ok())
+        window_.statusBar()->showMessage(QStringLiteral("已打开 %1").arg(path), 5000);
+    else
+        window_.statusBar()->showMessage(QStringLiteral("打开失败　%1").arg(result.errorMessage), 10000);
+    canvas_->setFocus();
+}
+
+bool EditorIntegration::saveFile(bool forceSaveAs)
+{
+    cancelGesture();
+    QGuiApplication::inputMethod()->commit();
+    QString path = session_.currentFilePath();
+    if (forceSaveAs || path.isEmpty()) {
+        const QString defaultPath = path.isEmpty()
+            ? (lastDirectory_.isEmpty() ? QStringLiteral("文档.qdoc") : lastDirectory_ + QStringLiteral("/文档.qdoc"))
+            : path;
+        QFileDialog dialog(&window_, forceSaveAs ? QStringLiteral("另存为") : QStringLiteral("保存文档"),
+                           defaultPath, QStringLiteral("文档工程 (*.qdoc)"));
+        dialog.setAcceptMode(QFileDialog::AcceptSave);
+        dialog.setDefaultSuffix(QStringLiteral("qdoc"));
+        if (dialog.exec() != QDialog::Accepted) {
+            canvas_->setFocus();
+            return false;
+        }
+        path = dialog.selectedFiles().value(0);
+        if (path.isEmpty()) {
+            canvas_->setFocus();
+            return false;
+        }
+        lastDirectory_ = QFileInfo(path).absolutePath();
+    }
+    const auto result = session_.saveAs(path);
+    if (result.ok()) {
+        window_.statusBar()->showMessage(QStringLiteral("已保存 %1").arg(path), 5000);
+    } else {
+        window_.statusBar()->showMessage(QStringLiteral("保存失败　%1").arg(result.errorMessage), 10000);
+    }
+    canvas_->setFocus();
+    return result.ok();
 }
 
 void EditorIntegration::exportWord()
