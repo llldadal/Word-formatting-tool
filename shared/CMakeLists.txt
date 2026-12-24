@@ -2,6 +2,7 @@
 add_library(EditorData STATIC
     DocumentSnapshot.h
     LayoutResult.h
+    PagedLayoutResult.h
     DataContracts.cpp
 )
 target_compile_features(EditorData PUBLIC cxx_std_17)

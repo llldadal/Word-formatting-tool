@@ -182,7 +182,8 @@ bool EditorSession::loadSnapshot(const data::DocumentSnapshot& snapshot)
     return true;
 }
 
-void EditorSession::startDocument(document::Document document, const data::ContainerId& textId)
+void EditorSession::startDocument(document::Document document, const data::ContainerId& textId,
+                                  QString filePath)
 {
     setLayoutSnapshot(document.toSnapshot());
     state_ = interaction::makeInitialState(snapshot_, layout_, textId);
@@ -193,7 +194,47 @@ void EditorSession::startDocument(document::Document document, const data::Conta
     preview_.reset();
     undoStack_.clear();
     redoStack_.clear();
+    currentFilePath_ = std::move(filePath);
+    savedRevision_ = snapshot_.revision;
+    emit documentMetaChanged();
     emit changed(true);
+}
+
+io::DocumentIoResult EditorSession::openFile(const QString& path)
+{
+    auto loaded = io::loadDocument(path);
+    if (!loaded.result.ok()) {
+        emit editRejected(loaded.result.errorMessage);
+        return loaded.result;
+    }
+    QString error;
+    auto document = document::Document::fromSnapshot(loaded.snapshot, &error);
+    if (!document) {
+        emit editRejected(error);
+        return {io::DocumentIoStatus::FormatError, error};
+    }
+    startDocument(std::move(*document), firstTextId(loaded.snapshot.root), path);
+    return {};
+}
+
+io::DocumentIoResult EditorSession::save()
+{
+    if (currentFilePath_.isEmpty())
+        return {io::DocumentIoStatus::IoError, QStringLiteral("尚未指定保存路径")};
+    return saveAs(currentFilePath_);
+}
+
+io::DocumentIoResult EditorSession::saveAs(const QString& path)
+{
+    const auto result = io::saveDocument(snapshot_, path);
+    if (!result.ok()) {
+        emit editRejected(result.errorMessage);
+        return result;
+    }
+    currentFilePath_ = path;
+    savedRevision_ = snapshot_.revision;
+    emit documentMetaChanged();
+    return result;
 }
 
 void EditorSession::setLayoutSnapshot(data::DocumentSnapshot snapshot)
@@ -927,16 +968,7 @@ bool EditorSession::accept(interaction::InteractionOutput output)
 
 io::DocxExportResult EditorSession::exportTo(const QString& path) const
 {
-    const auto built = io::buildDocx(snapshot_, layout::composeLayout(snapshot_));
-    if (!built.result.ok())
-        return built.result;
-
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly) || file.write(built.package) != built.package.size() || !file.commit()) {
-        return {io::DocxExportStatus::IoError,
-                QStringLiteral("无法写入 %1（%2）").arg(path, file.errorString()), {}};
-    }
-    return built.result;
+    return io::exportDocx(snapshot_, pagedLayout_, path);
 }
 
 } // namespace editor::app

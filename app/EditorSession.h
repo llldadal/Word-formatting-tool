@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DocumentModule.h"
+#include "DocumentStorage.h"
 #include "ContainerDragEngine.h"
 #include "DocxExportTypes.h"
 #include "HitTest.h"
@@ -23,6 +24,11 @@ public:
 
     bool newDocument();
     bool loadSnapshot(const data::DocumentSnapshot& snapshot);
+    io::DocumentIoResult openFile(const QString& path);
+    io::DocumentIoResult save();
+    io::DocumentIoResult saveAs(const QString& path);
+    const QString& currentFilePath() const { return currentFilePath_; }
+    bool isDirty() const { return snapshot_.revision != savedRevision_; }
     std::optional<data::ContainerId> insertImage(const QString& path, data::PlacementMode placement);
 
     const data::DocumentSnapshot& snapshot() const { return snapshot_; }
@@ -71,11 +77,13 @@ public:
 
 signals:
     void changed(bool layoutChanged);
+    void documentMetaChanged();
     void clipboardRequested(const QString& text);
     void editRejected(const QString& reason);
 
 private:
-    void startDocument(document::Document document, const data::ContainerId& textId);
+    void startDocument(document::Document document, const data::ContainerId& textId,
+                       QString filePath = {});
     void setLayoutSnapshot(data::DocumentSnapshot snapshot);
     bool accept(interaction::InteractionOutput output);
     bool pasteRichText(const interaction::RichTextClipboardPayload& payload);
@@ -108,6 +116,8 @@ private:
     std::deque<HistoryEntry> redoStack_;
     std::optional<interaction::Hit> dragAnchor_;
     QHash<QString, data::ResourceId> importedImages_;
+    QString currentFilePath_;
+    quint64 savedRevision_ = 0;
 };
 
 } // namespace editor::app

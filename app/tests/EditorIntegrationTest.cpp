@@ -19,6 +19,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -326,6 +327,11 @@ void testEditing(MainWindow& window, app::EditorSession& session, QWidget& input
     });
     action(window, "actionExportWord").trigger();
 
+    QTimer::singleShot(0, &window, [] {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        check(box != nullptr, "Expected the unsaved changes confirmation dialog");
+        box->button(QMessageBox::Discard)->click();
+    });
     action(window, "actionNew").trigger();
     check(session.state().caret.containerId != firstId && currentText(session).text.isEmpty() &&
           session.layout().documentRevision == session.snapshot().revision,
@@ -528,8 +534,11 @@ void testRealLayouts(MainWindow& window, app::EditorSession& session, QWidget& i
     check(canvas->paperToWidget(lastPaper.bottomRight()).y() < canvas->height(),
           "The canvas must include the entire last page");
     const auto path = output.filePath(QStringLiteral("overflow.docx"));
-    check(session.exportTo(path).status == io::DocxExportStatus::CompatibilityError && !QFile::exists(path),
-          "Export must report the overflow compatibility error without writing a file");
+    const auto overflowExport = session.exportTo(path);
+    check(overflowExport.ok() && QFile::exists(path),
+          "Paged export must succeed for case 08 once the floating image flows to page 2");
+    check(readDocumentXml(path).contains("<wp:anchor"),
+          "Paged export of case 08 must contain the floating image anchor");
 }
 
 void testRibbonAndZoom(MainWindow& window, app::EditorSession& session)
@@ -838,6 +847,71 @@ void testSoftWrapCrossContainerAndEdgeCases(MainWindow& window, app::EditorSessi
           "Typing or SelectAll on an empty page must be ignored cleanly");
 }
 
+void testSaveAndLoad(MainWindow& window, app::EditorSession& session, const QTemporaryDir& output)
+{
+    // 使用带浮动图片的多页/单页文档做保存/重开往返测试。
+    const auto source = editor::testing::makeLayoutCase(QStringLiteral("02")).document;
+    check(session.loadSnapshot(source), "Could not load case 02 for save/load test");
+    check(!session.isDirty(), "Freshly loaded snapshot must start clean");
+
+    const QString savePath = output.filePath(QStringLiteral("roundtrip.qdoc"));
+    check(session.saveAs(savePath).ok() && QFile::exists(savePath),
+          "saveAs must write a valid .qdoc archive");
+    check(session.currentFilePath() == savePath && !session.isDirty(),
+          "saveAs must record file path and clear dirty state");
+    check(window.windowTitle().contains(QStringLiteral("roundtrip.qdoc")),
+          "Window title must display saved file name");
+
+    // 破坏性清空当前会话后再打开保存的工程。
+    check(session.newDocument(), "Could not reset document before opening saved file");
+    check(session.openFile(savePath).ok(), "openFile must restore the saved .qdoc file");
+    check(session.currentFilePath() == savePath && !session.isDirty(),
+          "openFile must restore file path in clean state");
+    check(session.snapshot().page.size == source.page.size &&
+          session.snapshot().resources.size() == source.resources.size() &&
+          session.snapshot().root.children.size() == source.root.children.size(),
+          "openFile must preserve page settings, resources, and container tree");
+    check(session.snapshot().root.children.back().text.text == source.root.children.back().text.text,
+          "openFile must preserve exact text content");
+
+    // 修改后应变为脏状态，并能通过 save() 覆盖保存；打开损坏文件必须报错。
+    const auto bodyId = session.snapshot().root.children.back().id;
+    session.select({bodyId, 0}, {bodyId, 0});
+    editor::interaction::EditAction insertAct;
+    insertAct.kind = editor::interaction::EditActionKind::InsertText;
+    insertAct.text = QStringLiteral("新增：");
+    check(session.action(insertAct), "Could not edit reopened document");
+    check(session.isDirty(), "Editing after open must mark document dirty");
+    check(window.windowTitle().contains(QStringLiteral("*")),
+          "Window title must mark unsaved changes");
+    check(session.save().ok() && !session.isDirty(), "save() must persist changes and clear dirty state");
+
+    const QString badPath = output.filePath(QStringLiteral("corrupt.qdoc"));
+    {
+        QFile bad(badPath);
+        check(bad.open(QIODevice::WriteOnly) && bad.write("not-a-zip") == 9,
+              "Could not create corrupt archive fixture");
+    }
+    check(!session.openFile(badPath).ok(), "openFile must reject a corrupted .qdoc file");
+
+    // 分页导出应能把修改并重新打开的文档正确导出为 DOCX。
+    const QString docxPath = output.filePath(QStringLiteral("reopened.docx"));
+    check(session.exportTo(docxPath).ok() &&
+          QString::fromUtf8(readDocumentXml(docxPath)).contains(QStringLiteral("新增：")),
+          "Paged export must work on a reopened document");
+
+    // 校验跨页浮动对象的锚点挂在其所在页对应的段落中，而不是强行挂在第 0 段。
+    const auto overflow = editor::testing::makeLayoutCase(QStringLiteral("08")).document;
+    check(session.loadSnapshot(overflow), "Could not load case 08 for cross-page anchor test");
+    const QString overflowDocx = output.filePath(QStringLiteral("case08-anchor.docx"));
+    check(session.exportTo(overflowDocx).ok(), "Case 08 paged export failed");
+    const QString overflowXml = QString::fromUtf8(readDocumentXml(overflowDocx));
+    const auto anchorPos = overflowXml.indexOf(QStringLiteral("<wp:anchor"));
+    const auto firstParaEnd = overflowXml.indexOf(QStringLiteral("</w:p>"));
+    check(anchorPos > 0 && anchorPos > firstParaEnd,
+          "Floating object placed on page 2 must be anchored after the first paragraph");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -868,6 +942,7 @@ int main(int argc, char** argv)
     testObjectDragAndRichClipboard(window, session);
     testPagedEditing(window, session, output);
     testSoftWrapCrossContainerAndEdgeCases(window, session, *input);
+    testSaveAndLoad(window, session, output);
     check(session.newDocument() &&
           session.exportTo(output.filePath(QStringLiteral("missing/failure.docx"))).status == io::DocxExportStatus::IoError,
           "An invalid export path must return an IO error");
